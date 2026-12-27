@@ -287,6 +287,8 @@ export function createEmptyGamepadFrame(): GamepadFrameState {
 export class GamepadMapper {
   private prevButtons: boolean[] = [];
   private prevStickDir = { left: false, right: false, up: false, down: false };
+  private dirHoldStart = { left: 0, right: 0, up: 0, down: 0 };
+  private dirLastRepeat = { left: 0, right: 0, up: 0, down: 0 };
   private activeIndex = -1;
   private lastStatus: GamepadStatus = {
     connected: false,
@@ -304,9 +306,36 @@ export class GamepadMapper {
     return this.lastStatus.connected ? this.lastStatus.profile : 'xbox';
   }
 
+  private stepNavDir(
+    key: 'left' | 'right' | 'up' | 'down',
+    active: boolean,
+    nowMs: number,
+  ): boolean {
+    if (!active) {
+      this.prevStickDir[key] = false;
+      this.dirHoldStart[key] = 0;
+      this.dirLastRepeat[key] = 0;
+      return false;
+    }
+    if (!this.prevStickDir[key]) {
+      this.prevStickDir[key] = true;
+      this.dirHoldStart[key] = nowMs;
+      this.dirLastRepeat[key] = nowMs;
+      return true;
+    }
+    const heldMs = nowMs - this.dirHoldStart[key];
+    const sinceRepeat = nowMs - this.dirLastRepeat[key];
+    if (heldMs >= 340 && sinceRepeat >= 115) {
+      this.dirLastRepeat[key] = nowMs;
+      return true;
+    }
+    return false;
+  }
+
   public pollSnapshot(
     pads: readonly (MinimalGamepadLike | null)[],
     settings: GamepadSettings,
+    nowMs = Date.now(),
   ): GamepadFrameState {
     const out = createEmptyGamepadFrame();
 
@@ -327,6 +356,9 @@ export class GamepadMapper {
         this.lastStatus = { connected: false, name: '', profile: 'xbox', index: -1 };
         this.activeIndex = -1;
         this.prevButtons = [];
+        this.prevStickDir = { left: false, right: false, up: false, down: false };
+        this.dirHoldStart = { left: 0, right: 0, up: 0, down: 0 };
+        this.dirLastRepeat = { left: 0, right: 0, up: 0, down: 0 };
       }
       return out;
     }
@@ -365,6 +397,8 @@ export class GamepadMapper {
       const analogSteer = applyStickCurve(lx, settings.deadzone, settings.sensitivity);
       const dpadLeft = btn(14);
       const dpadRight = btn(15);
+      const dpadUp = btn(12);
+      const dpadDown = btn(13);
       out.steer = Math.abs(analogSteer) > 0.01 ? analogSteer : dpadLeft ? -1 : dpadRight ? 1 : 0;
 
       const rt = applyTriggerValue(val(7));
@@ -393,17 +427,16 @@ export class GamepadMapper {
       out.weatherTogglePressed = justPressed(bind.weather);
       out.garageTogglePressed = justPressed(bind.garage);
 
-      const navLeft = dpadLeft || lx < -0.58;
-      const navRight = dpadRight || lx > 0.58;
-      const navUp = btn(12) || ly < -0.58;
-      const navDown = btn(13) || ly > 0.58;
+      // Hysteresis prevents stick jitter from double-skipping menu items
+      const navLeft = dpadLeft || lx < (this.prevStickDir.left ? -0.34 : -0.55);
+      const navRight = dpadRight || lx > (this.prevStickDir.right ? 0.34 : 0.55);
+      const navUp = dpadUp || ly < (this.prevStickDir.up ? -0.34 : -0.55);
+      const navDown = dpadDown || ly > (this.prevStickDir.down ? 0.34 : 0.55);
 
-      out.navLeftPressed = navLeft && !this.prevStickDir.left;
-      out.navRightPressed = navRight && !this.prevStickDir.right;
-      out.navUpPressed = navUp && !this.prevStickDir.up;
-      out.navDownPressed = navDown && !this.prevStickDir.down;
-
-      this.prevStickDir = { left: navLeft, right: navRight, up: navUp, down: navDown };
+      out.navLeftPressed = this.stepNavDir('left', navLeft, nowMs);
+      out.navRightPressed = this.stepNavDir('right', navRight, nowMs);
+      out.navUpPressed = this.stepNavDir('up', navUp, nowMs);
+      out.navDownPressed = this.stepNavDir('down', navDown, nowMs);
     }
 
     this.prevButtons = pad.buttons.map((b) => Boolean(b?.pressed));

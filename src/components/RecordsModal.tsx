@@ -100,26 +100,32 @@ export function RecordsModal({
             </div>
           )}
 
-          {/* Track underline tabs */}
-          <div className="grid grid-cols-2 gap-3 border-b border-white/10 py-3 sm:grid-cols-4">
-            {TRACK_LIST.map((tr) => (
-              <button
-                key={tr.id}
-                type="button"
-                onClick={() => {
-                  setTab(tr.id);
-                  setShareStatus(null);
-                }}
-                className={`cursor-pointer border-b-2 pb-1 text-left font-display text-sm font-bold tracking-wide uppercase transition-colors ${
-                  tab === tr.id
-                    ? 'border-[#E8632B] text-[#F6F1E7]'
-                    : 'border-transparent text-[#F6F1E7]/50 hover:text-[#F6F1E7]'
-                }`}
-              >
-                {tr.name}
-              </button>
-            ))}
-          </div>
+          {/* Track underline tabs (only shown when multiple maps exist) */}
+          {TRACK_LIST.length > 1 ? (
+            <div className="grid grid-cols-2 gap-3 border-b border-white/10 py-3 sm:grid-cols-4">
+              {TRACK_LIST.map((tr) => (
+                <button
+                  key={tr.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(tr.id);
+                    setShareStatus(null);
+                  }}
+                  className={`cursor-pointer border-b-2 pb-1 text-left font-display text-sm font-bold tracking-wide uppercase transition-colors ${
+                    tab === tr.id
+                      ? 'border-[#E8632B] text-[#F6F1E7]'
+                      : 'border-transparent text-[#F6F1E7]/50 hover:text-[#F6F1E7]'
+                  }`}
+                >
+                  {tr.name}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="border-b border-white/10 py-2.5 font-display text-base font-bold tracking-wide text-[#E8C99B] uppercase">
+              {TRACK_LIST[0].name} · {TRACK_LIST[0].length} m
+            </div>
+          )}
 
           {/* Challenges */}
           <div className="border-b border-white/10 py-4">

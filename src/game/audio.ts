@@ -12,6 +12,9 @@ export class AlpineAudioEngine {
   private rainSource: AudioBufferSourceNode | null = null;
   private rainFilter: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
+  private riverSource: AudioBufferSourceNode | null = null;
+  private riverFilter: BiquadFilterNode | null = null;
+  private riverGain: GainNode | null = null;
   private muted = false;
   private unlocked = false;
   private freehubAccum = 0;
@@ -76,6 +79,21 @@ export class AlpineAudioEngine {
       this.rainGain.connect(this.ctx.destination);
       this.rainSource.start();
 
+      // Continuous alpine rushing river ambience modulated by proximity
+      this.riverSource = this.ctx.createBufferSource();
+      this.riverSource.buffer = this.noiseBuffer;
+      this.riverSource.loop = true;
+      this.riverFilter = this.ctx.createBiquadFilter();
+      this.riverFilter.type = 'bandpass';
+      this.riverFilter.frequency.value = 520;
+      this.riverFilter.Q.value = 0.7;
+      this.riverGain = this.ctx.createGain();
+      this.riverGain.gain.value = 0;
+      this.riverSource.connect(this.riverFilter);
+      this.riverFilter.connect(this.riverGain);
+      this.riverGain.connect(this.ctx.destination);
+      this.riverSource.start();
+
       this.unlocked = true;
     } catch {
       // Ignore restricted audio init errors
@@ -89,6 +107,7 @@ export class AlpineAudioEngine {
       this.gravelGain?.gain.setTargetAtTime(0, now, 0.04);
       this.windGain?.gain.setTargetAtTime(0, now, 0.04);
       this.rainGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.riverGain?.gain.setTargetAtTime(0, now, 0.05);
     }
   }
 
@@ -106,6 +125,7 @@ export class AlpineAudioEngine {
     weather: WeatherMode = 'clear',
     dt = 0.016,
     brakingWet = false,
+    riverProximity = 0,
   ): void {
     if (
       !this.ctx ||
@@ -122,6 +142,7 @@ export class AlpineAudioEngine {
       this.gravelGain.gain.setTargetAtTime(0, now, 0.06);
       this.windGain.gain.setTargetAtTime(0, now, 0.06);
       this.rainGain.gain.setTargetAtTime(0, now, 0.08);
+      this.riverGain?.gain.setTargetAtTime(0, now, 0.08);
       return;
     }
 
@@ -133,6 +154,13 @@ export class AlpineAudioEngine {
 
     // Rain loop
     this.rainGain.gain.setTargetAtTime(weather === 'rain' ? 0.042 : 0, now, 0.2);
+
+    // Rushing alpine river / waterfall ambience modulated by distance
+    if (this.riverGain && this.riverFilter) {
+      const rp = Math.max(0, Math.min(1, riverProximity));
+      this.riverGain.gain.setTargetAtTime(rp * rp * 0.095, now, 0.12);
+      this.riverFilter.frequency.setTargetAtTime(340 + rp * 640, now, 0.14);
+    }
 
     // Occasional distant alpine bird chirp in clear / dusk weather
     if (weather === 'clear' || weather === 'dusk') {
@@ -548,6 +576,7 @@ export class AlpineAudioEngine {
       this.gravelSource?.stop();
       this.windSource?.stop();
       this.rainSource?.stop();
+      this.riverSource?.stop();
       void this.ctx?.close();
     } catch {
       // Ignore cleanup errors

@@ -2,9 +2,50 @@ import type {
   BikeCategory,
   BikeCustomization,
   BikePreset,
+  BikeSetup,
   ColorSwatch,
   DecalStyle,
+  RiderId,
+  RiderPreset,
 } from './types';
+
+export const RIDER_PRESETS: Record<RiderId, RiderPreset> = {
+  enduro: {
+    id: 'enduro',
+    name: 'Léo',
+    role: 'Enduro',
+    tagline: 'Intégral, sac hydratation · Équilibré',
+    badge: 'ÉQUILIBRE',
+  },
+  freeride: {
+    id: 'freeride',
+    name: 'Maya',
+    role: 'Freeride',
+    tagline: 'Casque ouvert, hoodie & lunettes · Style libre',
+    badge: 'STYLE',
+  },
+  dh_pro: {
+    id: 'dh_pro',
+    name: 'Alex',
+    role: 'DH Pro',
+    tagline: 'Armure torse, aileron aéro & minerve · Race',
+    badge: 'PRO',
+  },
+  explorer: {
+    id: 'explorer',
+    name: 'Sam',
+    role: 'Alpin',
+    tagline: 'Bonnet-casque, doudoune & sac bivouac · Raid',
+    badge: 'EXPÉDITION',
+  },
+};
+
+export const RIDER_LIST: RiderPreset[] = [
+  RIDER_PRESETS.enduro,
+  RIDER_PRESETS.freeride,
+  RIDER_PRESETS.dh_pro,
+  RIDER_PRESETS.explorer,
+];
 
 export const BIKE_PRESETS: Record<BikeCategory, BikePreset> = {
   xc: {
@@ -225,6 +266,7 @@ export const TIRE_COMPOUNDS = [
 
 export const DEFAULT_BIKE_CUSTOMIZATION: BikeCustomization = {
   category: 'enduro',
+  riderId: 'enduro',
   frameColor: '#E8632B',
   rimColor: '#1C2123',
   helmetColor: '#F6F1E7',
@@ -238,6 +280,59 @@ export const DEFAULT_BIKE_CUSTOMIZATION: BikeCustomization = {
 };
 
 const STORAGE_KEY = 'crete_bike_custom_v1';
+
+export function extractBikeSetup(custom: BikeCustomization): BikeSetup {
+  return {
+    frameColor: custom.frameColor,
+    rimColor: custom.rimColor,
+    helmetColor: custom.helmetColor,
+    jerseyColor: custom.jerseyColor ?? DEFAULT_BIKE_CUSTOMIZATION.jerseyColor!,
+    goggleColor: custom.goggleColor ?? DEFAULT_BIKE_CUSTOMIZATION.goggleColor!,
+    decalStyle: custom.decalStyle ?? DEFAULT_BIKE_CUSTOMIZATION.decalStyle!,
+    brakeGrade: custom.brakeGrade ?? 'standard',
+    forkGrade: custom.forkGrade ?? 'standard',
+    tireCompound: custom.tireCompound,
+    suspensionPressure: custom.suspensionPressure,
+  };
+}
+
+/** Save the current setup under its category and load the saved setup (if any) for the target category. */
+export function switchBikeCategory(
+  current: BikeCustomization,
+  target: BikeCategory,
+): BikeCustomization {
+  if (current.category === target) return current;
+  const savedSetups: Partial<Record<BikeCategory, BikeSetup>> = {
+    ...(current.savedSetups ?? {}),
+    [current.category]: extractBikeSetup(current),
+  };
+  const nextSetup = savedSetups[target];
+  if (!nextSetup) {
+    return {
+      ...current,
+      category: target,
+      savedSetups,
+    };
+  }
+  return {
+    ...current,
+    ...nextSetup,
+    category: target,
+    savedSetups,
+  };
+}
+
+export function withUpdatedBikeSetup(
+  current: BikeCustomization,
+  patch: Partial<BikeCustomization>,
+): BikeCustomization {
+  const merged: BikeCustomization = { ...current, ...patch };
+  const savedSetups: Partial<Record<BikeCategory, BikeSetup>> = {
+    ...(merged.savedSetups ?? {}),
+    [merged.category]: extractBikeSetup(merged),
+  };
+  return { ...merged, savedSetups };
+}
 
 export function loadBikeCustomization(): BikeCustomization {
   try {
@@ -254,8 +349,39 @@ export function loadBikeCustomization(): BikeCustomization {
       typeof parsed.suspensionPressure === 'number' && Number.isFinite(parsed.suspensionPressure)
         ? Math.max(0, Math.min(1, parsed.suspensionPressure))
         : DEFAULT_BIKE_CUSTOMIZATION.suspensionPressure;
-    return {
+    const riderId: RiderId =
+      parsed.riderId && parsed.riderId in RIDER_PRESETS ? parsed.riderId : 'enduro';
+    const savedSetups: Partial<Record<BikeCategory, BikeSetup>> = {};
+    if (parsed.savedSetups && typeof parsed.savedSetups === 'object') {
+      for (const key of Object.keys(BIKE_PRESETS) as BikeCategory[]) {
+        const s = (parsed.savedSetups as Record<string, Partial<BikeSetup>>)[key];
+        if (!s || typeof s !== 'object') continue;
+        savedSetups[key] = {
+          frameColor: typeof s.frameColor === 'string' ? s.frameColor : DEFAULT_BIKE_CUSTOMIZATION.frameColor,
+          rimColor: typeof s.rimColor === 'string' ? s.rimColor : DEFAULT_BIKE_CUSTOMIZATION.rimColor,
+          helmetColor: typeof s.helmetColor === 'string' ? s.helmetColor : DEFAULT_BIKE_CUSTOMIZATION.helmetColor,
+          jerseyColor: typeof s.jerseyColor === 'string' ? s.jerseyColor : DEFAULT_BIKE_CUSTOMIZATION.jerseyColor!,
+          goggleColor: typeof s.goggleColor === 'string' ? s.goggleColor : DEFAULT_BIKE_CUSTOMIZATION.goggleColor!,
+          decalStyle:
+            s.decalStyle === 'none' || s.decalStyle === 'alpine' || s.decalStyle === 'race' || s.decalStyle === 'crest'
+              ? s.decalStyle
+              : DEFAULT_BIKE_CUSTOMIZATION.decalStyle!,
+          brakeGrade: s.brakeGrade === 'race' ? 'race' : 'standard',
+          forkGrade: s.forkGrade === 'factory' ? 'factory' : 'standard',
+          tireCompound:
+            s.tireCompound === 'dry' || s.tireCompound === 'mixed' || s.tireCompound === 'mud'
+              ? s.tireCompound
+              : DEFAULT_BIKE_CUSTOMIZATION.tireCompound,
+          suspensionPressure:
+            typeof s.suspensionPressure === 'number' && Number.isFinite(s.suspensionPressure)
+              ? Math.max(0, Math.min(1, s.suspensionPressure))
+              : DEFAULT_BIKE_CUSTOMIZATION.suspensionPressure,
+        };
+      }
+    }
+    const base: BikeCustomization = {
       category,
+      riderId,
       frameColor: typeof parsed.frameColor === 'string' ? parsed.frameColor : DEFAULT_BIKE_CUSTOMIZATION.frameColor,
       rimColor: typeof parsed.rimColor === 'string' ? parsed.rimColor : DEFAULT_BIKE_CUSTOMIZATION.rimColor,
       helmetColor: typeof parsed.helmetColor === 'string' ? parsed.helmetColor : DEFAULT_BIKE_CUSTOMIZATION.helmetColor,
@@ -269,7 +395,9 @@ export function loadBikeCustomization(): BikeCustomization {
       forkGrade: parsed.forkGrade === 'factory' ? 'factory' : 'standard',
       tireCompound,
       suspensionPressure,
+      savedSetups,
     };
+    return base;
   } catch {
     return { ...DEFAULT_BIKE_CUSTOMIZATION };
   }

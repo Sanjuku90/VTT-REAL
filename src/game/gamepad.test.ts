@@ -83,3 +83,37 @@ test('analog throttle drives proportional acceleration in physics', () => {
   }
   assert.ok(sHigh.speed > sLow.speed + 1.2, `expected full throttle faster (${sHigh.speed} vs ${sLow.speed})`);
 });
+
+test('GamepadMapper nav repeat, stick hysteresis, and disconnect reset behave reliably', () => {
+  const mapper = new GamepadMapper();
+  const emptyBtns = () => Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
+  const pad = (axes: number[], buttons = emptyBtns()) => ({
+    id: 'Xbox Wireless Controller',
+    index: 0,
+    connected: true,
+    axes,
+    buttons,
+  });
+
+  // Initial stick tilt triggers navDown once
+  const f1 = mapper.pollSnapshot([pad([0, 0.72, 0, 0])], DEFAULT_GAMEPAD_SETTINGS, 1000);
+  assert.equal(f1.navDownPressed, true);
+
+  // Brief jitter to 0.40 stays latched (hysteresis) -> no double trigger
+  const f2 = mapper.pollSnapshot([pad([0, 0.4, 0, 0])], DEFAULT_GAMEPAD_SETTINGS, 1100);
+  assert.equal(f2.navDownPressed, false);
+
+  // Still held past initial 340ms repeat delay -> repeats once
+  const f3 = mapper.pollSnapshot([pad([0, 0.75, 0, 0])], DEFAULT_GAMEPAD_SETTINGS, 1380);
+  assert.equal(f3.navDownPressed, true);
+
+  // Within 115ms repeat cooldown -> does not spam
+  const f4 = mapper.pollSnapshot([pad([0, 0.75, 0, 0])], DEFAULT_GAMEPAD_SETTINGS, 1440);
+  assert.equal(f4.navDownPressed, false);
+
+  // Disconnect resets latch cleanly so reconnecting with tilt triggers immediately again
+  mapper.pollSnapshot([], DEFAULT_GAMEPAD_SETTINGS, 1500);
+  const f5 = mapper.pollSnapshot([pad([0, 0.75, 0, 0])], DEFAULT_GAMEPAD_SETTINGS, 1600);
+  assert.equal(f5.navDownPressed, true);
+});
+

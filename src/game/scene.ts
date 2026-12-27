@@ -8,8 +8,12 @@ import {
 } from './gamepad';
 import {
   applyBikeCustomization,
+  applyBikeMud,
+  applyWindSwayShader,
+  createAlpineCairnMesh,
   createBikeRiderRig,
   createBonusGateMesh,
+  createBridgeStructure,
   createCheckpointArch,
   createChevronSignMesh,
   createCourseTapeRibbon,
@@ -19,17 +23,25 @@ import {
   createFinishArch,
   createFlagMeshes,
   createForkSignMesh,
+  createGarageStageMesh,
   createGhostRiderMesh,
+  createGrassTuftGeometry,
   createMountainSkyDome,
   createPuddleMesh,
   createRadarBoardMesh,
   createRampMesh,
+  createRiverRibbon,
+  createRootGardenMeshes,
+  createSkinnyMesh,
   createSpectatorMesh,
-  createStreamRibbon,
   createSummitChalet,
+  createWarningSignMesh,
+  createWaterfallMesh,
+  createWoodpileMesh,
   updateBikeRigPose,
   type BikeRig,
   type RadarBoardHandle,
+  type WindUniforms,
 } from './models';
 import { createInitialBikeState, FLOW_WINDOW, respawnAtCheckpoint, stepBikePhysics } from './physics';
 import { DEFAULT_GRAPHICS_SETTINGS } from './settings';
@@ -39,8 +51,12 @@ import {
   calculateMedal,
   formatDelta,
   generateGoldPaceGhost,
+  getBridgeAtZ,
+  getBridgeGorgeFactor,
   getGroundInfo,
+  getRiverChannelFactor,
   getSurfaceZoneAtZ,
+  getTerrainHeight,
   getTrackCenterX,
   getTrackElevation,
   getTrackTangentYaw,
@@ -83,6 +99,8 @@ export interface SceneCallbacks {
   onToggleGarage?: () => void;
   onCloseModals?: () => boolean;
   onConfirmModal?: () => void;
+  onGamepadNav?: (dir: 'up' | 'down' | 'left' | 'right') => void;
+  onGamepadConfirm?: () => boolean;
   getTrackRecord: (trackId: TrackId) => SavedTrackRecord | null;
   saveTrackRecord: (trackId: TrackId, record: SavedTrackRecord) => boolean;
 }
@@ -102,6 +120,7 @@ interface DustParticle {
 }
 
 const PARTICLE_COUNT = 110;
+const RIPPLE_COUNT = 16;
 const RAIN_COUNT = 180;
 const LEAF_COUNT = 75;
 const TIRE_MARK_COUNT = 220;
@@ -128,6 +147,7 @@ export class DownhillGameEngine {
   private graphicsSettings: GraphicsSettings = { ...DEFAULT_GRAPHICS_SETTINGS };
   private lastGamepadConnected = false;
   private lastGamepadName = '';
+  private gamepadRebinding = false;
   private bikeCustom: BikeCustomization = { ...DEFAULT_BIKE_CUSTOMIZATION };
 
   private trackId: TrackId = 'pins';
@@ -143,20 +163,47 @@ export class DownhillGameEngine {
   private weather: WeatherMode = 'clear';
   private isSoftwareGl = false;
   private modalOpen = false;
+  private garageMode = false;
+  private garageStageGroup: THREE.Group | null = null;
+  private garageTurntable: THREE.Group | null = null;
+  private garageTurntableAngle = 0;
+  private garageYaw = 0.62;
+  private garagePitch = 0.2;
+  private garageDist = 3.85;
+  private garageTargetY = 0.96;
+  private garageAutoSpin = true;
+  private garageLastDragMs = 0;
+  private garageSavedBg: THREE.Color | null = null;
+  private garageSavedFog: THREE.Fog | THREE.FogExp2 | null = null;
+  private garageSavedSunPos = new THREE.Vector3();
+  private garageSavedSunInt = 2.3;
+  private garageSavedHemiInt = 0.95;
+  private garageSavedCamFov = 58;
   private flagsGroup: THREE.Group | null = null;
   private birdsGroup = new THREE.Group();
   private spectators: THREE.Group[] = [];
   private deerList: THREE.Group[] = [];
   private aiRiders: Array<{ rig: BikeRig; z: number; laneOffset: number; speed: number; phase: number }> = [];
   private streamMeshes: THREE.Mesh[] = [];
+  private waterfallSheets: THREE.Mesh[] = [];
+  private waterfallMists: THREE.Mesh[] = [];
   private leafMesh!: THREE.InstancedMesh;
   private leafData: Float32Array = new Float32Array(LEAF_COUNT * 4);
   private headlamp!: THREE.PointLight;
   private dayClock = 0;
   private radarBoards: RadarBoardHandle[] = [];
   private racingLineGroup: THREE.Group | null = null;
-  private shrubInst: THREE.InstancedMesh | null = null;
+  private terrainMat: THREE.MeshStandardMaterial | null = null;
+  private bridgeDeckMats: THREE.MeshStandardMaterial[] = [];
+  private fogWisps: THREE.Mesh[] = [];
+  private windUniforms: WindUniforms = {
+    uTime: { value: 0 },
+    uWindStrength: { value: 1.0 },
+  };
   private wetness = 0;
+  private mudAmount = 0;
+  private touchSteer: number | undefined = undefined;
+  private rippleSpawnCooldown = 0;
 
   // Ghost replay recording & playback
   private activeGhostSamples: GhostSample[] = [];
@@ -171,10 +218,13 @@ export class DownhillGameEngine {
   private tireMarkCursor = 0;
   private lastTireMarkZ = 0;
 
-  // Pooled particles (dirt, mud, water, sparks) & rain streaks
+  // Pooled particles (dirt, mud, water, sparks), ripples & rain streaks
   private particleMesh!: THREE.InstancedMesh;
   private particles: DustParticle[] = [];
   private particleCursor = 0;
+  private rippleMesh!: THREE.InstancedMesh;
+  private ripples: Array<{ active: boolean; x: number; y: number; z: number; age: number; maxAge: number }> = [];
+  private rippleCursor = 0;
   private rainMesh!: THREE.InstancedMesh;
   private rainPositions: Float32Array = new Float32Array(RAIN_COUNT * 3);
 
@@ -308,17 +358,18 @@ export class DownhillGameEngine {
 
     this.sunLight = new THREE.DirectionalLight('#FFE0B0', 2.3);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.width = 1024;
-    this.sunLight.shadow.mapSize.height = 1024;
+    this.sunLight.shadow.mapSize.width = 2048;
+    this.sunLight.shadow.mapSize.height = 2048;
+    this.sunLight.shadow.radius = 2.6;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 110;
-    const d = 26;
+    this.sunLight.shadow.camera.far = 115;
+    const d = 24;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.03;
+    this.sunLight.shadow.bias = -0.00045;
+    this.sunLight.shadow.normalBias = 0.024;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -389,6 +440,26 @@ export class DownhillGameEngine {
     this.tireMarkMesh.instanceMatrix.needsUpdate = true;
     if (this.tireMarkMesh.instanceColor) this.tireMarkMesh.instanceColor.needsUpdate = true;
     this.scene.add(this.tireMarkMesh);
+
+    // Pooled expanding surface ripple rings for shallow river crossings & puddles
+    const rippleGeo = new THREE.RingGeometry(0.32, 0.48, 22);
+    rippleGeo.rotateX(-Math.PI / 2);
+    const rippleMat = new THREE.MeshBasicMaterial({
+      color: 0xe6f6fc,
+      transparent: true,
+      opacity: 0.56,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.rippleMesh = new THREE.InstancedMesh(rippleGeo, rippleMat, RIPPLE_COUNT);
+    this.rippleMesh.frustumCulled = false;
+    this._mat4.makeScale(0, 0, 0);
+    for (let i = 0; i < RIPPLE_COUNT; i++) {
+      this.rippleMesh.setMatrixAt(i, this._mat4);
+      this.ripples.push({ active: false, x: 0, y: -100, z: 0, age: 0, maxAge: 0.72 });
+    }
+    this.rippleMesh.instanceMatrix.needsUpdate = true;
+    this.scene.add(this.rippleMesh);
 
     // Ambient circling alpine birds high above the valley
     const birdGeo = new THREE.BufferGeometry();
@@ -523,6 +594,7 @@ export class DownhillGameEngine {
       mid,
       horizon,
       this.weather === 'rain' || this.weather === 'mist' || this.weather === 'night',
+      this.weather === 'night',
     );
     this.skyDome.position.copy(this.camera.position);
     this.scene.add(this.skyDome);
@@ -534,7 +606,19 @@ export class DownhillGameEngine {
     this.hemiLight.color.set(hemiSky);
     this.hemiLight.groundColor.set(hemiGround);
     this.hemiLight.intensity = hemiInt;
-    this.headlamp.intensity = this.weather === 'night' ? 8.5 : this.weather === 'dusk' ? 2.2 : 0;
+    this.headlamp.intensity = this.weather === 'night' ? 9.5 : this.weather === 'dusk' ? 2.8 : 0;
+    if (this.bikeRig?.headlampBeam) {
+      const showBeam = this.weather === 'night' || this.weather === 'dusk' || this.weather === 'mist';
+      this.bikeRig.headlampBeam.visible = showBeam;
+      const bMat = this.bikeRig.headlampBeam.material as THREE.MeshBasicMaterial;
+      bMat.opacity = this.weather === 'night' ? 0.14 : this.weather === 'dusk' ? 0.07 : 0.04;
+    }
+    this.windUniforms.uWindStrength.value =
+      this.weather === 'rain' ? 1.85 : this.weather === 'mist' ? 1.15 : this.weather === 'dusk' ? 0.78 : 1.0;
+    this.fogWisps.forEach((w) => {
+      const wm = w.material as THREE.MeshBasicMaterial;
+      wm.opacity = this.weather === 'mist' ? 0.42 : this.weather === 'rain' ? 0.36 : 0.16;
+    });
     this.rainMesh.visible = this.weather === 'rain' && this.graphicsSettings.rainDensity !== 'off';
     const allowShadows = !this.isSoftwareGl && this.graphicsSettings.shadows;
     this.renderer.shadowMap.enabled = allowShadows;
@@ -576,9 +660,15 @@ export class DownhillGameEngine {
       });
     }
 
+    this.streamMeshes = [];
+    this.waterfallSheets = [];
+    this.waterfallMists = [];
+    this.bridgeDeckMats = [];
+    this.fogWisps = [];
     this.applyWeatherLighting();
     this.buildTerrainRibbon();
     this.buildBridges();
+    this.buildRivers();
     this.buildDistantPeaks();
     this.buildPropsAndForest();
 
@@ -600,7 +690,7 @@ export class DownhillGameEngine {
     const p = cfg.palette;
     const zStart = 32;
     const zEnd = -(cfg.length + 58);
-    const zStep = 3.0;
+    const zStep = 3.2;
     const zSegs = Math.ceil((zStart - zEnd) / zStep);
     const xOffsets = [
       -64, -42, -26, -16, -10.5, -7.2, -5.2, -3.8, -2.2, -1.0, 0,
@@ -621,6 +711,7 @@ export class DownhillGameEngine {
     const grassCol = new THREE.Color(p.grassColor);
     const grassAlt = new THREE.Color(p.grassAltColor);
     const rockCol = new THREE.Color(p.rockColor);
+    const creekBedCol = new THREE.Color(p.rockColor).lerp(new THREE.Color('#344144'), 0.58);
     const tmp = new THREE.Color();
 
     for (let zi = 0; zi <= zSegs; zi++) {
@@ -634,16 +725,27 @@ export class DownhillGameEngine {
         const ox = xOffsets[xi];
         // Scale cross-section slightly wider in sharp hairpins so dirt width stays uniform
         const x = cx + ox * (Math.abs(ox) <= 9 ? perpScale : 1 + (perpScale - 1) * 0.45);
-        const info = getGroundInfo(x, z, this.trackId);
-        const y = info.surface === 'bridge' ? info.height - 4.4 : info.height;
+        const info = getTerrainHeight(x, z, this.trackId);
+        const y = info.height;
+        const gorgeFactor = getBridgeGorgeFactor(x, z, this.trackId).factor;
 
         positions.push(x, y, z);
         uvs.push(ox * 0.14, -z * 0.14);
 
         const absDx = info.distFromCenter;
         const noise = 0.5 + 0.5 * Math.sin(x * 0.18 + z * 0.14);
+        const riverF = getRiverChannelFactor(x, z, this.trackId);
 
-        if (absDx <= info.halfWidth) {
+        if (gorgeFactor > 0.25) {
+          // Carved rocky wet river gorge underneath timber trestle bridges
+          tmp.copy(creekBedCol).lerp(rockCol, noise * 0.45);
+          if (gorgeFactor < 0.6) {
+            tmp.lerp(grassCol, (0.6 - gorgeFactor) / 0.35 * 0.5);
+          }
+        } else if (riverF > 0.22) {
+          // Damp mossy stone riverbed flanking winding alpine rivers
+          tmp.copy(creekBedCol).lerp(grassAlt, (1 - riverF) * 0.45);
+        } else if (absDx <= info.halfWidth) {
           if (zone?.kind === 'mud') {
             tmp.copy(mudCol).multiplyScalar(0.82 + noise * 0.25);
           } else if (zone?.kind === 'roots') {
@@ -662,6 +764,11 @@ export class DownhillGameEngine {
         } else {
           tmp.copy(grassCol).lerp(grassAlt, noise);
         }
+
+        // Baked vertex Ambient Occlusion (subtle darkening inside ruts, gorge beds, and steep slopes)
+        const aoGorge = 1 - gorgeFactor * 0.28;
+        const aoSlope = ox !== 0 ? 1 - Math.min(0.14, Math.abs(info.bankSlope) * 0.22) : 1;
+        tmp.multiplyScalar(aoGorge * aoSlope);
 
         colors.push(tmp.r, tmp.g, tmp.b);
       }
@@ -686,13 +793,15 @@ export class DownhillGameEngine {
 
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      bumpMap: this.textures.groundBump,
-      bumpScale: 0.1,
-      roughness: 0.94,
+      normalMap: this.textures.groundNormal,
+      normalScale: new THREE.Vector2(0.72, 0.72),
+      roughnessMap: this.textures.groundRoughness,
+      roughness: 0.96,
       metalness: 0.0,
       flatShading: true,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
+    this.terrainMat = mat;
 
     const terrain = new THREE.Mesh(geo, mat);
     terrain.receiveShadow = true;
@@ -700,76 +809,69 @@ export class DownhillGameEngine {
   }
 
   private buildBridges(): void {
-    const deckMat = new THREE.MeshStandardMaterial({
-      map: this.textures.woodAlbedo,
-      bumpMap: this.textures.woodBump,
-      bumpScale: 0.05,
-      roughness: 0.86,
-      metalness: 0.02,
-    });
-    const postMat = new THREE.MeshStandardMaterial({
-      color: 0x4b3523,
-      roughness: 0.9,
-    });
+    const wispGeo = new THREE.PlaneGeometry(36, 18);
+    wispGeo.rotateX(-Math.PI / 2);
+    const wispOpacity = this.weather === 'mist' ? 0.42 : this.weather === 'rain' ? 0.36 : 0.16;
 
-    this.track.bridges.forEach((b) => {
-      const segs = 12;
-      const dz = (b.startZ - b.endZ) / segs;
-      for (let i = 0; i < segs; i++) {
-        const z0 = b.startZ - i * dz;
-        const z1 = z0 - dz;
-        const zm = (z0 + z1) * 0.5;
-        const xm = getTrackCenterX(zm, this.trackId);
-        const ym = getTrackElevation(zm, this.trackId) + 0.08;
-        const x0 = getTrackCenterX(z0, this.trackId);
-        const x1 = getTrackCenterX(z1, this.trackId);
-        const y0 = getTrackElevation(z0, this.trackId);
-        const y1 = getTrackElevation(z1, this.trackId);
-        const yaw = Math.atan2(x1 - x0, dz);
-        const pitch = Math.atan2(y1 - y0, dz);
-
-        const deck = new THREE.Mesh(new THREE.BoxGeometry(b.width, 0.24, dz + 0.2), deckMat);
-        deck.position.set(xm, ym, zm);
-        deck.rotation.order = 'YXZ';
-        deck.rotation.y = -yaw;
-        deck.rotation.x = pitch;
-        deck.receiveShadow = true;
-        deck.castShadow = !this.isSoftwareGl;
-        this.worldGroup.add(deck);
-
-        for (const side of [-1, 1]) {
-          const rail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.62, dz + 0.12), postMat);
-          rail.position.set(
-            xm + side * (b.width * 0.48) * Math.cos(yaw),
-            ym + 0.42,
-            zm + side * (b.width * 0.48) * Math.sin(yaw),
-          );
-          rail.rotation.order = 'YXZ';
-          rail.rotation.y = -yaw;
-          rail.rotation.x = pitch;
-          this.worldGroup.add(rail);
-
-          if (i % 3 === 0) {
-            const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 7.2, 6), postMat);
-            pillar.position.set(
-              xm + side * (b.width * 0.42) * Math.cos(yaw),
-              ym - 3.6,
-              zm + side * (b.width * 0.42) * Math.sin(yaw),
-            );
-            this.worldGroup.add(pillar);
-          }
+    this.track.bridges.forEach((b, idx) => {
+      const { group, streamMesh } = createBridgeStructure(
+        b,
+        this.trackId,
+        this.textures,
+        !this.isSoftwareGl,
+      );
+      group.traverse((obj) => {
+        const m = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+        if (m && m.name === 'bridgeDeckMat') {
+          this.bridgeDeckMats.push(m);
         }
-      }
+      });
+      this.streamMeshes.push(streamMesh);
+      this.worldGroup.add(group);
+
+      // Drifting low valley mist wisps skimming above the creek gorge beneath every bridge
+      const midZ = (b.startZ + b.endZ) * 0.5;
+      const midX = getTrackCenterX(midZ, this.trackId);
+      const creekY = getTerrainHeight(midX, midZ, this.trackId).height;
+      const wispMat = new THREE.MeshBasicMaterial({
+        map: this.textures.fogWisp,
+        transparent: true,
+        opacity: wispOpacity,
+        depthWrite: false,
+      });
+      const wisp = new THREE.Mesh(wispGeo, wispMat);
+      wisp.position.set(midX, creekY + 2.1, midZ);
+      wisp.userData.baseX = midX;
+      wisp.userData.phase = idx * 1.9;
+      this.fogWisps.push(wisp);
+      this.worldGroup.add(wisp);
+    });
+  }
+
+  private buildRivers(): void {
+    this.track.rivers.forEach((rv) => {
+      const riverMesh = createRiverRibbon(rv, this.trackId, this.textures.waterNormal);
+      this.streamMeshes.push(riverMesh);
+      this.worldGroup.add(riverMesh);
+    });
+    this.track.waterfalls.forEach((wf) => {
+      const wfGroup = createWaterfallMesh(wf, this.textures);
+      wfGroup.traverse((obj) => {
+        if ((obj as THREE.Mesh).userData?.isWaterfall) this.waterfallSheets.push(obj as THREE.Mesh);
+        if ((obj as THREE.Mesh).userData?.isMist) this.waterfallMists.push(obj as THREE.Mesh);
+      });
+      this.worldGroup.add(wfGroup);
     });
   }
 
   private buildDistantPeaks(): void {
     const p = this.track.config.palette;
-    const baseRock = new THREE.Color(p.rockColor).lerp(new THREE.Color(p.fogColor), 0.32);
-    const snowCol = new THREE.Color('#F2ECE3').lerp(new THREE.Color(p.fogColor), 0.25);
+    const baseRock = new THREE.Color(p.rockColor).lerp(new THREE.Color(p.fogColor), 0.28);
+    const strataDark = new THREE.Color(p.rockColor).multiplyScalar(0.68).lerp(new THREE.Color(p.fogColor), 0.22);
+    const snowCol = new THREE.Color('#F6F2EA').lerp(new THREE.Color(p.fogColor), 0.2);
 
     const makeRidgePeak = (radius: number, height: number, seed: number): THREE.Mesh => {
-      const geo = new THREE.ConeGeometry(radius, height, 7, 3);
+      const geo = new THREE.ConeGeometry(radius, height, 9, 5);
       const pos = geo.attributes.position;
       const colors: number[] = [];
       const col = new THREE.Color();
@@ -780,14 +882,15 @@ export class DownhillGameEngine {
         let z = pos.getZ(i);
         const hNorm = (y + height * 0.5) / height;
         if (hNorm < 0.96) {
-          const j = 0.78 + 0.38 * Math.sin(x * 0.05 + seed) + 0.24 * Math.cos(z * 0.04 - seed * 1.4);
-          x *= j * 1.45;
-          z *= j * 0.85;
-          y += Math.sin(x * 0.03 + seed) * height * 0.09 * (1 - hNorm * 0.5);
+          const j = 0.76 + 0.36 * Math.sin(x * 0.05 + seed) + 0.24 * Math.cos(z * 0.04 - seed * 1.4);
+          x *= j * 1.5;
+          z *= j * 0.9;
+          y += Math.sin(x * 0.03 + seed) * height * 0.1 * (1 - hNorm * 0.5);
           pos.setXYZ(i, x, y, z);
         }
-        const snowBlend = Math.max(0, Math.min(1, (hNorm - 0.62) / 0.26));
-        col.copy(baseRock).lerp(snowCol, snowBlend);
+        const strataBand = 0.5 + 0.5 * Math.sin(hNorm * 18 + seed);
+        const snowBlend = Math.max(0, Math.min(1, (hNorm - 0.58 + strataBand * 0.07) / 0.25));
+        col.copy(baseRock).lerp(strataDark, strataBand * 0.35).lerp(snowCol, snowBlend);
         colors.push(col.r, col.g, col.b);
       }
 
@@ -796,24 +899,34 @@ export class DownhillGameEngine {
 
       const mat = new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.96,
+        roughness: 0.95,
         metalness: 0.0,
         flatShading: true,
       });
       return new THREE.Mesh(geo, mat);
     };
 
+    // Expansive panoramic alpine amphitheater spanning the full 3.2km valley
     const peaks: Array<[number, number, number, number, number]> = [
-      [-190, 95, -260, 95, 195],
-      [215, 92, -310, 105, 205],
-      [-235, 62, -560, 125, 240],
-      [210, 56, -650, 130, 250],
-      [-30, 48, -980, 170, 300],
-      [-210, 45, -900, 145, 265],
-      [220, 42, -910, 150, 270],
+      [-185, 255, -260, 108, 220],
+      [215, 248, -320, 118, 230],
+      [-245, 200, -720, 138, 265],
+      [225, 195, -840, 144, 275],
+      [-265, 132, -1280, 165, 300],
+      [265, 128, -1380, 170, 310],
+      [-235, 62, -1860, 178, 325],
+      [245, 58, -1960, 184, 335],
+      [-240, -10, -2420, 190, 345],
+      [250, -15, -2520, 195, 355],
+      [-220, -68, -2960, 205, 365],
+      [230, -72, -3060, 210, 375],
+      [-280, -90, -3420, 225, 385],
+      [290, -92, -3480, 235, 395],
+      [0, -110, -3720, 265, 420],
+      [12, 295, 180, 165, 260],
     ];
     peaks.forEach(([x, y, z, r, h], idx) => {
-      const m = makeRidgePeak(r, h, idx * 2.3 + (this.trackId === 'granit' ? 5.1 : 0));
+      const m = makeRidgePeak(r, h, idx * 2.3);
       m.position.set(x, y, z);
       m.rotation.y = (idx - 3) * 0.35;
       this.worldGroup.add(m);
@@ -825,8 +938,18 @@ export class DownhillGameEngine {
 
     const chaletX = SUMMIT_CHALET_POS.x;
     const chaletZ = SUMMIT_CHALET_POS.z;
-    const chaletY = getGroundInfo(chaletX, chaletZ, this.trackId).height - 0.15;
+    const chaletY = getTerrainHeight(chaletX, chaletZ, this.trackId).height - 0.15;
     this.worldGroup.add(createSummitChalet(chaletX, chaletY, chaletZ, -1.08, this.textures));
+    // Stacked firewood pile & trail marker cairn near start chalet
+    const wpX = chaletX - 5.2;
+    const wpZ = chaletZ + 2.6;
+    const wpY = getTerrainHeight(wpX, wpZ, this.trackId).height;
+    this.worldGroup.add(createWoodpileMesh(wpX, wpY, wpZ, 0.48, this.textures));
+    const startCairnX = -7.6;
+    const startCairnZ = -18;
+    this.worldGroup.add(
+      createAlpineCairnMesh(startCairnX, getTerrainHeight(startCairnX, startCairnZ, this.trackId).height, startCairnZ, 0.3, this.textures),
+    );
 
     const startPostMat = new THREE.MeshStandardMaterial({
       map: this.textures.woodAlbedo,
@@ -839,9 +962,9 @@ export class DownhillGameEngine {
     for (const side of [-1, 1]) {
       const px = side * 5.9;
       const pz = -1.5;
-      const py = getGroundInfo(px, pz, this.trackId).height;
-      const post = new THREE.Mesh(new THREE.BoxGeometry(0.45, 2.4, 0.45), startPostMat);
-      post.position.set(px, py + 1.1, pz);
+      const py = getTerrainHeight(px, pz, this.trackId).height;
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.0, 0.45), startPostMat);
+      post.position.set(px, py + 0.8, pz);
       post.castShadow = !this.isSoftwareGl;
       this.worldGroup.add(post);
 
@@ -852,15 +975,15 @@ export class DownhillGameEngine {
       for (let f = 0; f < 5; f++) {
         const fz = -4.5 - f * 4.2;
         const fx = side * 6.45;
-        const fy = getGroundInfo(fx, fz, this.trackId).height;
-        const fp = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 1.35, 6), startPostMat);
-        fp.position.set(fx, fy + 0.55, fz);
+        const fy = getTerrainHeight(fx, fz, this.trackId).height;
+        const fp = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 1.9, 6), startPostMat);
+        fp.position.set(fx, fy + 0.28, fz);
         fp.castShadow = !this.isSoftwareGl;
         this.worldGroup.add(fp);
 
         if (f < 4) {
           const fzNext = fz - 4.2;
-          const fyNext = getGroundInfo(fx, fzNext, this.trackId).height;
+          const fyNext = getTerrainHeight(fx, fzNext, this.trackId).height;
           const dy = fyNext - fy;
           const railLen = Math.hypot(4.2, dy) + 0.18;
           const rz = fz - 2.1;
@@ -884,73 +1007,96 @@ export class DownhillGameEngine {
       this.worldGroup.add(createPuddleMesh(pd));
     });
 
+    this.track.skinnies.forEach((sk) => {
+      this.worldGroup.add(createSkinnyMesh(sk, this.trackId, this.textures));
+    });
+
+    this.track.surfaceZones.forEach((zn) => {
+      if (zn.kind === 'roots') {
+        this.worldGroup.add(createRootGardenMeshes(zn, this.trackId, this.textures));
+      }
+    });
+
+    this.track.warningSigns.forEach((ws) => {
+      this.worldGroup.add(createWarningSignMesh(ws));
+    });
+
     this.track.forks.forEach((fk) => {
       this.worldGroup.add(createForkSignMesh(fk));
+      const cx = fk.x + Math.cos(fk.yaw) * -6.4;
+      const cz = fk.startZ + Math.sin(fk.yaw) * -6.4;
+      this.worldGroup.add(
+        createAlpineCairnMesh(cx, getTerrainHeight(cx, cz, this.trackId).height, cz, fk.yaw, this.textures),
+      );
     });
 
     this.spectators = [];
     this.deerList = [];
-    this.streamMeshes = [];
     this.aiRiders = [];
     this.radarBoards = [];
     this.racingLineGroup = null;
-    this.shrubInst = null;
 
-    // Authentic red/white (left) & blue/white (right) DH race course tape along outer trail edges
-    const tapeLeft: THREE.Vector3[] = [];
-    const tapeRight: THREE.Vector3[] = [];
+    // Discontinuous red/white (left) & blue/white (right) DH race course tape stopping cleanly at bridges
+    const segmentsLeft: THREE.Vector3[][] = [];
+    const segmentsRight: THREE.Vector3[][] = [];
+    let curLeft: THREE.Vector3[] = [];
+    let curRight: THREE.Vector3[] = [];
+    const flushTape = () => {
+      if (curLeft.length >= 2) segmentsLeft.push(curLeft);
+      if (curRight.length >= 2) segmentsRight.push(curRight);
+      curLeft = [];
+      curRight = [];
+    };
     const tapeLen = Math.min(this.track.config.length - 40, 1100);
-    for (let z = -22; z >= -tapeLen; z -= 7) {
+    for (let z = -26; z >= -tapeLen; z -= 7) {
+      const nearBridge =
+        getBridgeAtZ(z, this.trackId) !== null ||
+        getBridgeAtZ(z + 2.5, this.trackId) !== null ||
+        getBridgeAtZ(z - 2.5, this.trackId) !== null;
+      if (nearBridge) {
+        flushTape();
+        continue;
+      }
       const cx = getTrackCenterX(z, this.trackId);
       const yaw = getTrackTangentYaw(z, this.trackId);
       const hw = getTrailHalfWidth(z, this.trackId) + 0.85;
-      // Forward tangent in (x,z) is (+sin(yaw), -cos(yaw)); right normal is (+cos(yaw), +sin(yaw))
       const nx = Math.cos(yaw);
       const nz = Math.sin(yaw);
       const lx = cx - nx * hw;
       const lz = z - nz * hw;
       const rx = cx + nx * hw;
       const rz = z + nz * hw;
-      tapeLeft.push(new THREE.Vector3(lx, getGroundInfo(lx, lz, this.trackId).height, lz));
-      tapeRight.push(new THREE.Vector3(rx, getGroundInfo(rx, rz, this.trackId).height, rz));
+      curLeft.push(new THREE.Vector3(lx, getTerrainHeight(lx, lz, this.trackId).height, lz));
+      curRight.push(new THREE.Vector3(rx, getTerrainHeight(rx, rz, this.trackId).height, rz));
     }
+    flushTape();
     const tapeRedTex = createCourseTapeTexture('#d63628');
     const tapeBlueTex = createCourseTapeTexture('#2868c8');
-    this.worldGroup.add(createCourseTapeRibbon(tapeLeft, tapeRight, tapeRedTex, tapeBlueTex));
+    this.worldGroup.add(createCourseTapeRibbon(segmentsLeft, segmentsRight, tapeRedTex, tapeBlueTex));
 
-    // Shimmering mountain streams crossing the track
-    const streamZones = [-190, -520, -910];
-    for (const sz of streamZones) {
-      if (Math.abs(sz) < this.track.config.length - 120) {
-        const sx = getTrackCenterX(sz, this.trackId);
-        const sy = getGroundInfo(sx, sz, this.trackId).height;
-        const sm = createStreamRibbon(sx, sy, sz, 28, getTrackTangentYaw(sz, this.trackId) * 0.4);
-        this.streamMeshes.push(sm);
-        this.worldGroup.add(sm);
-      }
-    }
-
-    // Alpine deer grazing peacefully near forest edges
+    // Alpine deer grazing peacefully near forest edges (skipping bridge gorges)
     const deerOffsets = [-82, -240, -410, -680, -1040];
     deerOffsets.forEach((dz, idx) => {
       if (Math.abs(dz) > this.track.config.length - 100) return;
       const side = idx % 2 === 0 ? -1 : 1;
       const dx = getTrackCenterX(dz, this.trackId) + side * (11.5 + (idx % 3) * 2.2);
-      const dy = getGroundInfo(dx, dz, this.trackId).height;
+      if (getBridgeGorgeFactor(dx, dz, this.trackId).factor > 0.15) return;
+      const dy = getTerrainHeight(dx, dz, this.trackId).height;
       const deer = createDeerMesh(idx * 1.7);
-      deer.position.set(dx, dy, dz);
+      deer.position.set(dx, dy - 0.04, dz);
       deer.rotation.y = side > 0 ? -Math.PI * 0.65 : Math.PI * 0.65;
       this.deerList.push(deer);
       this.worldGroup.add(deer);
     });
 
-    // 2 Live AI rival cyclists riding the mountain trail
+    // 2 Live AI rival cyclists riding further down the mountain trail
     const aiPalettes = [
       { frameColor: '#36B37E', rimColor: '#1C2123', helmetColor: '#F4C94E', jerseyColor: '#2F6F8F' },
       { frameColor: '#F4C94E', rimColor: '#E8632B', helmetColor: '#1D2224', jerseyColor: '#B83A3A' },
     ];
     aiPalettes.forEach((pal, idx) => {
       const rig = createBikeRiderRig(this.textures);
+      rig.bodyPivot.rotation.order = 'YXZ';
       applyBikeCustomization(rig, {
         category: idx === 0 ? 'enduro' : 'downhill',
         tireCompound: 'mixed',
@@ -960,8 +1106,8 @@ export class DownhillGameEngine {
       this.worldGroup.add(rig.root);
       this.aiRiders.push({
         rig,
-        z: -24 - idx * 45,
-        laneOffset: idx === 0 ? -1.4 : 1.5,
+        z: -52 - idx * 68,
+        laneOffset: idx === 0 ? -1.45 : 1.5,
         speed: 13.5 + idx * 1.8,
         phase: idx * 2.1,
       });
@@ -971,9 +1117,10 @@ export class DownhillGameEngine {
     this.track.bonusGates.forEach((g) => {
       this.worldGroup.add(createBonusGateMesh(g));
       if (g.kind === 'radar') {
-        const boardX = g.x + g.halfWidth + 2.1;
-        const boardY = getGroundInfo(boardX, g.z, this.trackId).height;
-        const handle = createRadarBoardMesh(g.id, boardX, boardY, g.z, g.yaw);
+        const boardX = g.x + Math.cos(g.yaw) * (g.halfWidth + 2.2);
+        const boardZ = g.z + Math.sin(g.yaw) * (g.halfWidth + 2.2);
+        const boardY = getTerrainHeight(boardX, boardZ, this.trackId).height;
+        const handle = createRadarBoardMesh(g.id, boardX, boardY, boardZ, g.yaw);
         this.radarBoards.push(handle);
         this.worldGroup.add(handle.group);
       }
@@ -981,17 +1128,21 @@ export class DownhillGameEngine {
 
     this.track.checkpoints.forEach((cp, idx) => {
       this.worldGroup.add(createCheckpointArch(cp, this.textures));
-      // Cluster cheering alpine spectators safely off-trail beside checkpoints
+      // Cluster cheering alpine spectators safely off-trail perpendicular to checkpoint arch
+      const nx = Math.cos(cp.yaw);
+      const nz = Math.sin(cp.yaw);
       for (let s = 0; s < 2; s++) {
         const side = s === 0 ? -1 : 1;
-        const sx = cp.x + side * (cp.halfWidth + 2.4 + (idx % 2) * 0.7);
-        const sz = cp.z + (s === 0 ? 1.4 : -1.2);
-        const sy = getGroundInfo(sx, sz, this.trackId).height;
+        const distOut = cp.halfWidth + 2.4 + (idx % 2) * 0.7;
+        const sx = cp.x + side * nx * distOut;
+        const sz = cp.z + side * nz * distOut;
+        if (getBridgeGorgeFactor(sx, sz, this.trackId).factor > 0.2) continue;
+        const sy = getTerrainHeight(sx, sz, this.trackId).height;
         const fan = createSpectatorMesh(
           sx,
           sy,
           sz,
-          side < 0 ? 1.35 : -1.35,
+          side < 0 ? Math.PI * 0.5 - cp.yaw : -Math.PI * 0.5 - cp.yaw,
           fanColors[(idx * 2 + s) % fanColors.length],
           idx * 1.4 + s * 2.1,
         );
@@ -1008,7 +1159,7 @@ export class DownhillGameEngine {
       const offset = s % 3;
       const sx = this.track.finishX + side * (6.2 + offset * 1.6);
       const sz = this.track.finishZ + 2.5 - offset * 2.2;
-      const sy = getGroundInfo(sx, sz, this.trackId).height;
+      const sy = getTerrainHeight(sx, sz, this.trackId).height;
       const fan = createSpectatorMesh(
         sx,
         sy,
@@ -1049,36 +1200,63 @@ export class DownhillGameEngine {
       this.worldGroup.add(createChevronSignMesh(cs));
     });
 
-    // Instanced pine & golden larch forest (deeply anchored trunks prevent slope floating)
+    // Instanced sculpted 4-tier pine & golden larch forest (deeply anchored trunks prevent slope floating)
     const allTrees = this.track.scenicTrees;
     const trees =
       this.graphicsSettings.treeDensity === 'reduced'
         ? allTrees.filter((_, idx) => idx % 2 === 0)
         : allTrees;
     if (trees.length > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(0.16, 0.34, 4.4, 6);
-      trunkGeo.translate(0, 0.6, 0); // extends 1.6m underground below origin!
-      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3523, roughness: 0.94 });
+      const trunkGeo = new THREE.CylinderGeometry(0.14, 0.34, 4.9, 7);
+      trunkGeo.translate(0, 0.65, 0); // extends -1.8m underground below origin!
+      const trunkMat = new THREE.MeshStandardMaterial({
+        map: this.textures.barkAlbedo,
+        normalMap: this.textures.barkNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        roughness: 0.94,
+      });
 
-      const frondLowGeo = new THREE.ConeGeometry(2.05, 3.0, 7);
-      frondLowGeo.translate(0, 2.55, 0);
-      const frondMidGeo = new THREE.ConeGeometry(1.58, 2.8, 7);
-      frondMidGeo.translate(0, 4.35, 0);
-      const frondTopGeo = new THREE.ConeGeometry(1.06, 2.5, 7);
-      frondTopGeo.translate(0, 5.95, 0);
+      // Staggered organic conifer crown tiers with drooping scalloped edges
+      const buildCrownTier = (rBot: number, rTop: number, h: number, yCenter: number, rotOff: number, sides = 9) => {
+        const g = new THREE.CylinderGeometry(rTop, rBot, h, sides, 1);
+        const pos = g.attributes.position;
+        for (let k = 0; k < pos.count; k++) {
+          const vx = pos.getX(k);
+          const vy = pos.getY(k);
+          const vz = pos.getZ(k);
+          if (vy < 0) {
+            const ang = Math.atan2(vz, vx);
+            const flare = 0.88 + 0.18 * Math.sin(ang * 4.5 + rotOff);
+            pos.setXYZ(k, vx * flare, vy - Math.max(0, Math.sin(ang * 4.5 + rotOff)) * 0.24, vz * flare);
+          }
+        }
+        g.computeVertexNormals();
+        g.rotateY(rotOff);
+        g.translate(0, yCenter, 0);
+        return g;
+      };
+
+      const frondLowGeo = buildCrownTier(2.25, 0.55, 2.5, 2.65, 0.1, 9);
+      const frondMidGeo = buildCrownTier(1.85, 0.42, 2.35, 4.15, 0.85, 9);
+      const frondUpGeo = buildCrownTier(1.38, 0.26, 2.1, 5.55, 1.7, 8);
+      const frondTopGeo = buildCrownTier(0.86, 0.03, 2.1, 6.95, 2.4, 7);
 
       const frondMat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         roughness: 0.88,
         flatShading: true,
       });
+      // GPU wind-sway anchored strictly at tree base (zero CPU cost, zero floating!)
+      applyWindSwayShader(frondMat, this.windUniforms, 0.18, 1.4, 6.6);
 
       const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, trees.length);
       const lowInst = new THREE.InstancedMesh(frondLowGeo, frondMat, trees.length);
       const midInst = new THREE.InstancedMesh(frondMidGeo, frondMat, trees.length);
+      const upInst = new THREE.InstancedMesh(frondUpGeo, frondMat, trees.length);
       const topInst = new THREE.InstancedMesh(frondTopGeo, frondMat, trees.length);
       lowInst.castShadow = !this.isSoftwareGl;
       midInst.castShadow = !this.isSoftwareGl;
+      upInst.castShadow = !this.isSoftwareGl;
       topInst.castShadow = !this.isSoftwareGl;
 
       const darkCol = new THREE.Color(p.pineDark);
@@ -1086,7 +1264,7 @@ export class DownhillGameEngine {
       const larchCol = new THREE.Color('#B5893B');
 
       trees.forEach((tr, i) => {
-        this._vec3.set(tr.x, tr.y - 0.32, tr.z);
+        this._vec3.set(tr.x, tr.y - 0.12, tr.z);
         this._quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, tr.yaw);
         this._scale3.setScalar(tr.scale);
         this._mat4.compose(this._vec3, this._quat, this._scale3);
@@ -1094,42 +1272,47 @@ export class DownhillGameEngine {
         trunkInst.setMatrixAt(i, this._mat4);
         lowInst.setMatrixAt(i, this._mat4);
         midInst.setMatrixAt(i, this._mat4);
+        upInst.setMatrixAt(i, this._mat4);
         topInst.setMatrixAt(i, this._mat4);
 
-        const isLarch = (this.trackId === 'pins' || this.trackId === 'park') && tr.tint > 0.84;
+        const isLarch = tr.tint > 0.84;
         if (isLarch) {
-          this._color.copy(larchCol).multiplyScalar(0.88 + (tr.tint - 0.84) * 1.4);
+          this._color.copy(larchCol).multiplyScalar(0.86 + (tr.tint - 0.84) * 1.4);
         } else {
           this._color.copy(darkCol).lerp(lightCol, tr.tint);
         }
         lowInst.setColorAt(i, this._color);
-        this._color.multiplyScalar(1.08);
+        this._color.multiplyScalar(1.06);
         midInst.setColorAt(i, this._color);
-        this._color.multiplyScalar(1.08);
+        this._color.multiplyScalar(1.06);
+        upInst.setColorAt(i, this._color);
+        this._color.multiplyScalar(1.06);
         topInst.setColorAt(i, this._color);
       });
 
       trunkInst.computeBoundingSphere();
       lowInst.computeBoundingSphere();
       midInst.computeBoundingSphere();
+      upInst.computeBoundingSphere();
       topInst.computeBoundingSphere();
-      this.worldGroup.add(trunkInst, lowInst, midInst, topInst);
+      this.worldGroup.add(trunkInst, lowInst, midInst, upInst, topInst);
     }
 
     const shrubs = this.track.scenicShrubs;
     if (shrubs.length > 0) {
-      const shrubGeo = new THREE.DodecahedronGeometry(0.62, 0);
-      shrubGeo.scale(1.25, 0.72, 1.15);
+      const shrubGeo = new THREE.DodecahedronGeometry(0.62, 1);
+      shrubGeo.scale(1.3, 0.72, 1.2);
       const shrubMat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         roughness: 0.94,
         flatShading: true,
       });
+      applyWindSwayShader(shrubMat, this.windUniforms, 0.055, -0.1, 0.65);
       const shrubInst = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubs.length);
       const shrubDark = new THREE.Color(p.grassAltColor).multiplyScalar(0.95);
       const shrubLight = new THREE.Color(p.pineLight).lerp(new THREE.Color('#7C9654'), 0.45);
       shrubs.forEach((sh, i) => {
-        this._vec3.set(sh.x, sh.y + 0.1 * sh.scale, sh.z);
+        this._vec3.set(sh.x, sh.y - 0.15 * sh.scale, sh.z);
         this._quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, sh.yaw);
         this._scale3.setScalar(sh.scale);
         this._mat4.compose(this._vec3, this._quat, this._scale3);
@@ -1138,18 +1321,56 @@ export class DownhillGameEngine {
         shrubInst.setColorAt(i, this._color);
       });
       shrubInst.computeBoundingSphere();
-      this.shrubInst = shrubInst;
       this.worldGroup.add(shrubInst);
     }
+
+    // Lush wind-swayed alpine grass tufts framing the dirt-to-meadow trail edge!
+    const grassCount = this.graphicsSettings.treeDensity === 'reduced' ? 280 : 520;
+    const grassGeo = createGrassTuftGeometry();
+    const grassMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.9,
+      side: THREE.DoubleSide,
+    });
+    applyWindSwayShader(grassMat, this.windUniforms, 0.09, 0.0, 0.55);
+    const grassInst = new THREE.InstancedMesh(grassGeo, grassMat, grassCount);
+    const gBaseCol = new THREE.Color(p.grassColor);
+    const gDryCol = new THREE.Color(p.trailColor).lerp(new THREE.Color(p.grassColor), 0.48);
+    let gPlaced = 0;
+    const gLen = this.track.config.length - 12;
+    for (let i = 0; i < grassCount; i++) {
+      const gz = -12 - (i / grassCount) * gLen;
+      if (getBridgeAtZ(gz, this.trackId)) continue;
+      const side = i % 2 === 0 ? -1 : 1;
+      const yaw = getTrackTangentYaw(gz, this.trackId);
+      const hw = getTrailHalfWidth(gz, this.trackId) + 0.35 + ((i * 37) % 100) * 0.025;
+      const gx = getTrackCenterX(gz, this.trackId) + side * Math.cos(yaw) * hw;
+      const gzw = gz + side * Math.sin(yaw) * hw;
+      if (getBridgeGorgeFactor(gx, gzw, this.trackId).factor > 0.25) continue;
+      const gy = getTerrainHeight(gx, gzw, this.trackId).height;
+      this._vec3.set(gx, gy - 0.06, gzw);
+      this._quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, (i * 2.13) % (Math.PI * 2));
+      this._scale3.setScalar(0.85 + ((i * 19) % 10) * 0.06);
+      this._mat4.compose(this._vec3, this._quat, this._scale3);
+      grassInst.setMatrixAt(gPlaced, this._mat4);
+      this._color.copy(gBaseCol).lerp(gDryCol, ((i * 13) % 10) / 14);
+      grassInst.setColorAt(gPlaced, this._color);
+      gPlaced++;
+    }
+    grassInst.count = gPlaced;
+    grassInst.computeBoundingSphere();
+    this.worldGroup.add(grassInst);
 
     const flowers = this.track.scenicFlowers;
     if (flowers.length > 0) {
       const flowerGeo = new THREE.DodecahedronGeometry(0.14, 0);
+      flowerGeo.scale(1.0, 1.25, 1.0);
       const flowerMat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         roughness: 0.78,
         flatShading: true,
       });
+      applyWindSwayShader(flowerMat, this.windUniforms, 0.045, -0.05, 0.22);
       const flowerInst = new THREE.InstancedMesh(flowerGeo, flowerMat, flowers.length);
       const palette = [
         new THREE.Color('#F2D06B'),
@@ -1157,7 +1378,7 @@ export class DownhillGameEngine {
         new THREE.Color('#E88B5A'),
       ];
       flowers.forEach((fl, i) => {
-        this._vec3.set(fl.x, fl.y, fl.z);
+        this._vec3.set(fl.x, fl.y + 0.05 * fl.scale, fl.z);
         this._quat.identity();
         this._scale3.setScalar(fl.scale);
         this._mat4.compose(this._vec3, this._quat, this._scale3);
@@ -1174,6 +1395,7 @@ export class DownhillGameEngine {
       pebGeo.scale(1.2, 0.52, 0.9);
       const pebMat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(p.rockColor).lerp(new THREE.Color(p.trailColor), 0.35),
+        normalMap: this.textures.rockNormal,
         roughness: 0.95,
         flatShading: true,
       });
@@ -1192,9 +1414,10 @@ export class DownhillGameEngine {
     const boulderGeo = createDisplacedBoulderGeometry(1.7);
     const boulderMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      bumpMap: this.textures.rockBump,
-      bumpScale: 0.08,
-      roughness: 0.92,
+      normalMap: this.textures.rockNormal,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: this.textures.rockRoughness,
+      roughness: 0.94,
       flatShading: true,
     });
     const baseRockCol = new THREE.Color(p.rockColor);
@@ -1203,9 +1426,9 @@ export class DownhillGameEngine {
       const rockInst = new THREE.InstancedMesh(boulderGeo, boulderMat, rocks.length);
       rockInst.receiveShadow = true;
       rocks.forEach((rk, i) => {
-        this._vec3.set(rk.x, rk.y + rk.height * 0.28, rk.z);
+        this._vec3.set(rk.x, rk.y + rk.scale * 0.18, rk.z);
         this._quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, rk.yaw);
-        this._scale3.set(rk.scale * 1.15, rk.scale * 0.85, rk.scale);
+        this._scale3.set(rk.scale, rk.scale * 0.85, rk.scale);
         this._mat4.compose(this._vec3, this._quat, this._scale3);
         rockInst.setMatrixAt(i, this._mat4);
         this._color.copy(baseRockCol).multiplyScalar(0.84 + rk.tint * 0.34);
@@ -1215,35 +1438,40 @@ export class DownhillGameEngine {
       this.worldGroup.add(rockInst);
     }
 
-    const logGeo = new THREE.CylinderGeometry(0.32, 0.36, 3.0, 8);
+    const logGeo = new THREE.CylinderGeometry(0.32, 0.36, 2.9, 10);
     logGeo.rotateZ(Math.PI / 2);
     const logMat = new THREE.MeshStandardMaterial({
-      map: this.textures.woodAlbedo,
-      bumpMap: this.textures.woodBump,
-      bumpScale: 0.05,
+      map: this.textures.barkAlbedo,
+      normalMap: this.textures.barkNormal,
+      normalScale: new THREE.Vector2(0.9, 0.9),
       roughness: 0.92,
+    });
+    const logEndMat = new THREE.MeshStandardMaterial({
+      color: 0xc29a6c,
+      roughness: 0.88,
     });
     const obsBoulderMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(p.rockColor).multiplyScalar(0.95),
-      bumpMap: this.textures.rockBump,
-      bumpScale: 0.1,
-      roughness: 0.88,
+      normalMap: this.textures.rockNormal,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: this.textures.rockRoughness,
+      roughness: 0.9,
       flatShading: true,
     });
 
     this.track.obstacles.forEach((obs) => {
       if (obs.kind === 'log') {
-        const m = new THREE.Mesh(logGeo, logMat);
-        m.position.set(obs.x, obs.y + 0.26, obs.z);
+        const m = new THREE.Mesh(logGeo, [logMat, logEndMat, logEndMat]);
+        m.position.set(obs.x, obs.y + 0.24, obs.z);
         m.rotation.y = -obs.yaw;
         m.castShadow = !this.isSoftwareGl;
         m.receiveShadow = true;
         this.worldGroup.add(m);
       } else {
         const m = new THREE.Mesh(boulderGeo, obsBoulderMat);
-        m.position.set(obs.x, obs.y + obs.height * 0.35, obs.z);
+        m.position.set(obs.x, obs.y + obs.scale * 0.22, obs.z);
         m.rotation.y = obs.yaw;
-        m.scale.set(obs.scale, obs.scale * 0.9, obs.scale * 0.92);
+        m.scale.set(obs.scale, obs.scale * 0.88, obs.scale * 0.96);
         m.castShadow = !this.isSoftwareGl;
         m.receiveShadow = true;
         this.worldGroup.add(m);
@@ -1264,6 +1492,8 @@ export class DownhillGameEngine {
     this.currentGhostProgress = null;
     this.lastCrashReported = 0;
     this.lastCpReported = 0;
+    this.mudAmount = 0;
+    applyBikeMud(this.bikeRig, 0);
     this.clearTireMarks();
     this.clearHeldInputs();
     this.setPhase('playing');
@@ -1318,6 +1548,8 @@ export class DownhillGameEngine {
     if (this.phase !== 'playing' && this.phase !== 'paused') return;
     if (this.bike.finished || this.bike.failed) return;
     respawnAtCheckpoint(this.bike, this.track);
+    this.mudAmount *= 0.4;
+    applyBikeMud(this.bikeRig, this.mudAmount);
     this.clearHeldInputs();
     this.snapCameraBehindBike();
     if (this.phase === 'paused') this.setPhase('playing');
@@ -1417,6 +1649,71 @@ export class DownhillGameEngine {
     };
   }
 
+  public getTrackMinimapSample(samples = 72): {
+    points: Array<{ x: number; y: number; progress: number }>;
+    rivers: Array<{ points: Array<{ x: number; y: number }> }>;
+    bridges: Array<{ x: number; y: number; progress: number }>;
+    crossings: Array<{ x: number; y: number }>;
+    checkpoints: Array<{ x: number; y: number }>;
+  } {
+    const len = this.track.config.length;
+    const rawPts: Array<{ wx: number; wz: number; p: number }> = [];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let i = 0; i <= samples; i++) {
+      const p = i / samples;
+      const wz = -p * len;
+      const wx = getTrackCenterX(wz, this.trackId);
+      if (wx < minX) minX = wx;
+      if (wx > maxX) maxX = wx;
+      rawPts.push({ wx, wz, p });
+    }
+    const padX = 16;
+    const spanX = Math.max(40, maxX - minX + padX * 2);
+    const toNormX = (wx: number) => 10 + ((wx - minX + padX) / spanX) * 80;
+    const toNormY = (wz: number) => 6 + (Math.max(0, Math.min(len, -wz)) / len) * 88;
+
+    const points = rawPts.map((pt) => ({
+      x: Number(toNormX(pt.wx).toFixed(1)),
+      y: Number(toNormY(pt.wz).toFixed(1)),
+      progress: pt.p,
+    }));
+    const rivers = this.track.rivers
+      .filter((rv) => !rv.isCrossing)
+      .map((rv) => {
+        const rPts: Array<{ x: number; y: number }> = [];
+        const steps = 10;
+        for (let i = 0; i <= steps; i++) {
+          const z = rv.startZ + ((rv.endZ - rv.startZ) * i) / steps;
+          const cx = getTrackCenterX(z, this.trackId) + rv.side * rv.sideOffset;
+          rPts.push({ x: Number(toNormX(cx).toFixed(1)), y: Number(toNormY(z).toFixed(1)) });
+        }
+        return { points: rPts };
+      });
+    const bridges = this.track.bridges.map((b) => {
+      const mz = (b.startZ + b.endZ) * 0.5;
+      return {
+        x: Number(toNormX(getTrackCenterX(mz, this.trackId)).toFixed(1)),
+        y: Number(toNormY(mz).toFixed(1)),
+        progress: -mz / len,
+      };
+    });
+    const crossings = this.track.rivers
+      .filter((rv) => rv.isCrossing)
+      .map((rv) => {
+        const mz = (rv.startZ + rv.endZ) * 0.5;
+        return {
+          x: Number(toNormX(getTrackCenterX(mz, this.trackId)).toFixed(1)),
+          y: Number(toNormY(mz).toFixed(1)),
+        };
+      });
+    const checkpoints = this.track.checkpoints.map((cp) => ({
+      x: Number(toNormX(cp.x).toFixed(1)),
+      y: Number(toNormY(cp.z).toFixed(1)),
+    }));
+    return { points, rivers, bridges, crossings, checkpoints };
+  }
+
   private clearTireMarks(): void {
     if (!this.tireMarkMesh) return;
     this._mat4.makeScale(0, 0, 0);
@@ -1444,6 +1741,163 @@ export class DownhillGameEngine {
 
   public setModalOpen(open: boolean): void {
     this.modalOpen = open;
+  }
+
+  public setGamepadRebinding(active: boolean): void {
+    this.gamepadRebinding = active;
+  }
+
+  public setGarageMode(open: boolean): void {
+    if (open === this.garageMode) return;
+    this.garageMode = open;
+
+    if (open) {
+      if (!this.garageStageGroup) {
+        const built = createGarageStageMesh(this.textures);
+        this.garageStageGroup = built.group;
+        this.garageTurntable = built.turntable;
+        this.scene.add(this.garageStageGroup);
+      }
+      this.garageSavedBg = this.scene.background instanceof THREE.Color ? this.scene.background.clone() : null;
+      this.garageSavedFog = this.scene.fog;
+      this.garageSavedSunPos.copy(this.sunLight.position);
+      this.garageSavedSunInt = this.sunLight.intensity;
+      this.garageSavedHemiInt = this.hemiLight.intensity;
+      this.garageSavedCamFov = this.camera.fov;
+
+      this.worldGroup.visible = false;
+      this.particleMesh.visible = false;
+      this.rippleMesh.visible = false;
+      this.tireMarkMesh.visible = false;
+      this.birdsGroup.visible = false;
+      this.rainMesh.visible = false;
+      this.leafMesh.visible = false;
+      this.ghostMesh.visible = false;
+      if (this.skyDome) this.skyDome.visible = false;
+      this.garageStageGroup.visible = true;
+
+      this.scene.background = new THREE.Color('#19211f');
+      this.scene.fog = new THREE.FogExp2('#19211f', 0.045);
+      this.sunLight.intensity = 1.95;
+      this.sunLight.position.set(4.5, 6.8, 5.2);
+      this.sunLight.target.position.set(0, 0.8, 0);
+      this.hemiLight.intensity = 0.85;
+      this.camera.fov = 42;
+      this.camera.updateProjectionMatrix();
+
+      // Clean showroom bike (no residual trail mud)
+      applyBikeMud(this.bikeRig, 0);
+      // Ensure rider is fully visible in showroom even if entering from FPS mode
+      this.bikeRig.riderHead.visible = true;
+      this.bikeRig.riderTorso.visible = true;
+      this.bikeRig.pelvis.visible = true;
+      this.bikeRig.shadowMesh.position.y = 0.025;
+      this.bikeRig.shadowMesh.scale.setScalar(1.0);
+      (this.bikeRig.shadowMesh.material as THREE.MeshBasicMaterial).opacity = 0.58;
+
+      this.garageYaw = 0.55;
+      this.garagePitch = 0.2;
+      this.garageDist = 3.85;
+      this.garageTargetY = 0.96;
+      this.garageTurntableAngle = 0.35;
+      this.garageAutoSpin = true;
+      this.garageLastDragMs = 0;
+      if (this.garageTurntable) this.garageTurntable.rotation.y = this.garageTurntableAngle;
+      this.syncBikeForGarage(0.016);
+    } else {
+      if (this.garageStageGroup) this.garageStageGroup.visible = false;
+      this.worldGroup.visible = true;
+      this.particleMesh.visible = true;
+      this.rippleMesh.visible = true;
+      this.tireMarkMesh.visible = true;
+      this.birdsGroup.visible = true;
+      this.leafMesh.visible = true;
+      this.rainMesh.visible = this.weather === 'rain' && this.graphicsSettings.rainDensity !== 'off';
+      if (this.skyDome) this.skyDome.visible = true;
+
+      if (this.garageSavedBg) this.scene.background = this.garageSavedBg;
+      this.scene.fog = this.garageSavedFog;
+      this.sunLight.position.copy(this.garageSavedSunPos);
+      this.sunLight.intensity = this.garageSavedSunInt;
+      this.hemiLight.intensity = this.garageSavedHemiInt;
+      this.camera.fov = this.garageSavedCamFov;
+      this.camera.updateProjectionMatrix();
+
+      applyBikeMud(this.bikeRig, this.mudAmount);
+      this.setCameraMode(this.cameraMode);
+      this.syncBikeVisual(0.016);
+      if (this.phase === 'title') this.snapCameraForTitle();
+      else this.snapCameraBehindBike();
+    }
+  }
+
+  public orbitGarageCamera(deltaYaw: number, deltaPitch: number, deltaZoom = 0): void {
+    // Rotate the physical showroom turntable + bike together under fixed studio lights!
+    this.garageTurntableAngle -= deltaYaw;
+    this.garagePitch = Math.max(0.04, Math.min(0.95, this.garagePitch + deltaPitch));
+    this.garageDist = Math.max(2.15, Math.min(6.4, this.garageDist + deltaZoom));
+    this.garageAutoSpin = false;
+    this.garageLastDragMs = performance.now();
+  }
+
+  public setGarageCameraPreset(preset: 'hero' | 'profile' | 'rider' | 'wheels'): void {
+    this.garageAutoSpin = false;
+    this.garageLastDragMs = performance.now();
+    if (preset === 'hero') {
+      this.garageTurntableAngle = 0.35;
+      this.garageYaw = 0.55;
+      this.garagePitch = 0.2;
+      this.garageDist = 3.85;
+      this.garageTargetY = 0.96;
+    } else if (preset === 'profile') {
+      this.garageTurntableAngle = 1.02;
+      this.garageYaw = 0.55;
+      this.garagePitch = 0.09;
+      this.garageDist = 3.7;
+      this.garageTargetY = 0.92;
+    } else if (preset === 'rider') {
+      this.garageTurntableAngle = -0.14;
+      this.garageYaw = 0.55;
+      this.garagePitch = 0.14;
+      this.garageDist = 2.45;
+      this.garageTargetY = 1.42;
+    } else if (preset === 'wheels') {
+      this.garageTurntableAngle = 0.72;
+      this.garageYaw = 0.55;
+      this.garagePitch = 0.08;
+      this.garageDist = 2.65;
+      this.garageTargetY = 0.55;
+    }
+  }
+
+  private syncBikeForGarage(dt: number): void {
+    if (this.garageTurntable) {
+      this.garageTurntable.rotation.y = this.garageTurntableAngle;
+    }
+    this.bikeRig.root.position.set(0, 0.02, 0);
+    this.bikeRig.root.rotation.y = this.garageTurntableAngle;
+    this.bikeRig.bodyPivot.rotation.set(0, 0, 0);
+    this.bikeRig.bodyPivot.scale.set(1, 1, 1);
+    this.bikeRig.forkPivot.rotation.y = 0.06;
+    const breathe = Math.sin(this.dayClock * 1.4) * 0.015;
+    updateBikeRigPose(
+      this.bikeRig,
+      0.35,
+      false,
+      0,
+      false,
+      dt,
+      0.08 + breathe,
+      0.08,
+      0.1,
+      0.06,
+      0,
+      0,
+      false,
+      false,
+      false,
+      0,
+    );
   }
 
   public getLiveGamepadAxes(): {
@@ -1485,6 +1939,14 @@ export class DownhillGameEngine {
     }
   }
 
+  public setTouchSteer(steer: number | undefined): void {
+    this.audio.unlock();
+    this.touchSteer =
+      typeof steer === 'number' && Number.isFinite(steer)
+        ? Math.max(-1, Math.min(1, steer))
+        : undefined;
+  }
+
   private reportDiscrete(): void {
     this.callbacks.onDiscreteUpdate({
       crashes: this.bike.crashes,
@@ -1518,6 +1980,7 @@ export class DownhillGameEngine {
     this.input.barspinPressed = false;
     this.input.jumpHeld = false;
     this.input.jumpPressed = false;
+    this.touchSteer = undefined;
   }
 
   private emitToast(label: string, tone: ToastMessage['tone']): void {
@@ -1553,6 +2016,45 @@ export class DownhillGameEngine {
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
   }
 
+  private spawnRipple(x: number, y: number, z: number): void {
+    const rp = this.ripples[this.rippleCursor];
+    this.rippleCursor = (this.rippleCursor + 1) % RIPPLE_COUNT;
+    rp.active = true;
+    rp.x = x;
+    rp.y = y;
+    rp.z = z;
+    rp.age = 0;
+    rp.maxAge = 0.72;
+  }
+
+  private computeRiverProximity(x: number, z: number): number {
+    let best = 0;
+    const rivers = this.track.rivers;
+    for (let i = 0; i < rivers.length; i++) {
+      const rv = rivers[i];
+      if (z > rv.startZ + 28 || z < rv.endZ - 28) continue;
+      if (rv.isCrossing) {
+        const dz = Math.max(0, Math.max(z - rv.startZ, rv.endZ - z));
+        const p = Math.max(0, 1 - dz / 28);
+        if (p > best) best = p;
+      } else {
+        const cx = getTrackCenterX(z, this.trackId);
+        const rx = cx + rv.side * rv.sideOffset;
+        const dist = Math.hypot(x - rx, Math.max(0, Math.max(z - rv.startZ, rv.endZ - z)));
+        const p = Math.max(0, 1 - dist / 26) * 0.65;
+        if (p > best) best = p;
+      }
+    }
+    const wfs = this.track.waterfalls;
+    for (let i = 0; i < wfs.length; i++) {
+      const wf = wfs[i];
+      const dist = Math.hypot(x - wf.x, z - wf.z);
+      const p = Math.max(0, 1 - dist / 52) * 0.95;
+      if (p > best) best = p;
+    }
+    return best;
+  }
+
   private updateParticles(dt: number): void {
     let dirty = false;
     for (let i = 0; i < PARTICLE_COUNT; i++) {
@@ -1579,6 +2081,29 @@ export class DownhillGameEngine {
       this.particleMesh.setMatrixAt(i, this._mat4);
     }
     if (dirty) this.particleMesh.instanceMatrix.needsUpdate = true;
+
+    // Update expanding water surface ripple rings
+    let ripDirty = false;
+    for (let i = 0; i < RIPPLE_COUNT; i++) {
+      const rp = this.ripples[i];
+      if (!rp.active) continue;
+      ripDirty = true;
+      rp.age += dt;
+      if (rp.age >= rp.maxAge) {
+        rp.active = false;
+        this._mat4.makeScale(0, 0, 0);
+        this.rippleMesh.setMatrixAt(i, this._mat4);
+        continue;
+      }
+      const u = rp.age / rp.maxAge;
+      const sc = 0.65 + u * 2.85;
+      this._vec3.set(rp.x, rp.y, rp.z);
+      this._scale3.set(sc, 1, sc);
+      this._quat.identity();
+      this._mat4.compose(this._vec3, this._quat, this._scale3);
+      this.rippleMesh.setMatrixAt(i, this._mat4);
+    }
+    if (ripDirty) this.rippleMesh.instanceMatrix.needsUpdate = true;
 
     // Update rain streaks following rider
     if (this.rainMesh.visible) {
@@ -1607,18 +2132,19 @@ export class DownhillGameEngine {
       this.rainMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Gentle wind flutter on trail flags, shrub sway, cheering spectators & circling alpine birds
+    // Gentle wind flutter on ALL trail flags, cheering spectators & smooth circling alpine birds
     const t = this.tourTime + this.bike.elapsedTime;
     if (this.flagsGroup) {
       const children = this.flagsGroup.children;
-      const flutter = Math.sin(t * 4.2) * 0.08;
-      for (let i = 0; i < children.length; i += 2) {
-        const cloth = children[i].children[1];
-        if (cloth) cloth.rotation.y = (i % 4 === 0 ? 0.35 : Math.PI - 0.35) + flutter * (i % 3 === 0 ? 1 : -1);
+      for (let i = 0; i < children.length; i++) {
+        const fg = children[i];
+        const cloth = fg.children[1];
+        if (cloth) {
+          const baseRotY = Number(fg.userData.baseRotY ?? 0.35);
+          const phase = Number(fg.userData.phase ?? i * 0.7);
+          cloth.rotation.y = baseRotY + Math.sin(t * 4.2 + phase) * 0.14;
+        }
       }
-    }
-    if (this.shrubInst) {
-      this.shrubInst.rotation.z = Math.sin(t * 2.1) * 0.008;
     }
     for (let i = 0; i < this.spectators.length; i++) {
       const fan = this.spectators[i];
@@ -1626,9 +2152,13 @@ export class DownhillGameEngine {
       const baseY = Number(fan.userData.baseY ?? fan.position.y);
       const armPivot = fan.userData.armPivot as THREE.Group | undefined;
       if (armPivot) armPivot.rotation.z = -0.35 + Math.sin(t * 6.0 + ph) * 0.55;
-      fan.position.y = baseY + Math.abs(Math.sin(t * 3.6 + ph)) * 0.12;
+      fan.position.y = baseY;
+      fan.rotation.z = Math.sin(t * 2.4 + ph) * 0.03;
     }
-    this.birdsGroup.position.set(this.bike.x, this.bike.y + 38, this.bike.z - 65);
+    const birdLerp = 1 - Math.exp(-0.7 * dt);
+    this.birdsGroup.position.x += (this.bike.x - this.birdsGroup.position.x) * birdLerp;
+    this.birdsGroup.position.y += (this.bike.y + 42 - this.birdsGroup.position.y) * birdLerp;
+    this.birdsGroup.position.z += (this.bike.z - 68 - this.birdsGroup.position.z) * birdLerp;
     this.birdsGroup.children.forEach((bird, idx) => {
       const ang = t * (0.22 + idx * 0.03) + idx * 1.3;
       const r = 24 + idx * 8;
@@ -1702,6 +2232,8 @@ export class DownhillGameEngine {
       !b.grounded,
       b.noHanderActive,
       b.tailwhipAngle,
+      b.crashed,
+      b.crashTimer,
     );
 
     if (this.headlamp) {
@@ -1726,12 +2258,59 @@ export class DownhillGameEngine {
     this.sunLight.target.position.set(b.x, b.y, b.z - 10);
   }
 
+  private getMinCameraFloor(x: number, z: number, clearance: number): number {
+    const pad = 0.65;
+    let maxGround = getGroundInfo(x, z, this.trackId, this.track.ramps).height;
+    const hL = getGroundInfo(x - pad, z, this.trackId, this.track.ramps).height;
+    const hR = getGroundInfo(x + pad, z, this.trackId, this.track.ramps).height;
+    const hF = getGroundInfo(x, z - pad, this.trackId, this.track.ramps).height;
+    const hB = getGroundInfo(x, z + pad, this.trackId, this.track.ramps).height;
+    if (hL > maxGround) maxGround = hL;
+    if (hR > maxGround) maxGround = hR;
+    if (hF > maxGround) maxGround = hF;
+    if (hB > maxGround) maxGround = hB;
+    return maxGround + clearance;
+  }
+
+  private clampCameraLineOfSight(
+    camPos: THREE.Vector3,
+    anchorX: number,
+    anchorY: number,
+    anchorZ: number,
+    clearance: number,
+  ): void {
+    // Check terrain right under camera + radial footprint so near plane never clips embankments
+    let minY = this.getMinCameraFloor(camPos.x, camPos.z, clearance);
+    // Ray-march sightline from rider back to camera so crests/berms never occlude or put camera underground
+    const steps = 6;
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const sx = anchorX + (camPos.x - anchorX) * t;
+      const sz = anchorZ + (camPos.z - anchorZ) * t;
+      const groundH = getGroundInfo(sx, sz, this.trackId, this.track.ramps).height;
+      const neededY = groundH + clearance * (0.45 + 0.55 * t);
+      const lineY = anchorY + (camPos.y - anchorY) * t;
+      if (lineY < neededY) {
+        const raisedCamY = anchorY + (neededY - anchorY) / t;
+        if (raisedCamY > minY) minY = raisedCamY;
+      }
+    }
+    if (camPos.y < minY) {
+      camPos.y = minY;
+    }
+  }
+
+  private getPortraitFovBonus(): number {
+    return this.camera.aspect < 0.85 ? Math.min(18, (0.85 - this.camera.aspect) * 42) : 0;
+  }
+
   private snapCameraForTitle(): void {
     this._camPos.set(4.1, this.bike.y + 3.0, this.bike.z + 6.4);
+    this.clampCameraLineOfSight(this._camPos, this.bike.x, this.bike.y + 1.0, this.bike.z, 1.6);
     this._camTarget.set(0.6, this.bike.y - 0.6, this.bike.z - 14.5);
     this.camera.position.copy(this._camPos);
     this.camera.lookAt(this._camTarget);
-    this.camera.fov = 52;
+    this.camera.fov = 52 + this.getPortraitFovBonus();
     this.camera.updateProjectionMatrix();
   }
 
@@ -1739,7 +2318,8 @@ export class DownhillGameEngine {
     const b = this.bike;
     const fwdX = Math.sin(b.yaw);
     const fwdZ = -Math.cos(b.yaw);
-    this._camPos.set(b.x - fwdX * 7.8, b.y + 4.2, b.z - fwdZ * 7.8);
+    this._camPos.set(b.x - fwdX * 7.2, b.y + 4.1, b.z - fwdZ * 7.2);
+    this.clampCameraLineOfSight(this._camPos, b.x, b.y + 1.0, b.z, 1.65);
     this._camTarget.set(b.x + fwdX * 9.5, b.y - 1.1, b.z + fwdZ * 9.5);
     this.camera.position.copy(this._camPos);
     this.camera.lookAt(this._camTarget);
@@ -1747,15 +2327,19 @@ export class DownhillGameEngine {
 
   private updateCamera(dt: number): void {
     const b = this.bike;
+    const fovBonus = this.getPortraitFovBonus();
     if (this.photoMode && this.phase === 'paused') {
       const horiz = Math.cos(this.photoPitch) * this.photoDist;
       const py = b.y + 1.0 + Math.sin(this.photoPitch) * this.photoDist;
       const px = b.x + Math.sin(this.photoYaw - b.yaw) * horiz;
       const pz = b.z + Math.cos(this.photoYaw - b.yaw) * horiz;
-      this.camera.position.set(px, py, pz);
+      this._desiredCamPos.set(px, py, pz);
+      this.clampCameraLineOfSight(this._desiredCamPos, b.x, b.y + 0.9, b.z, 0.9);
+      this.camera.position.copy(this._desiredCamPos);
       this.camera.lookAt(b.x, b.y + 0.85, b.z);
-      if (Math.abs(this.camera.fov - 50) > 0.2) {
-        this.camera.fov += (50 - this.camera.fov) * (1 - Math.exp(-10 * dt));
+      const targetFov = 50 + fovBonus * 0.6;
+      if (Math.abs(this.camera.fov - targetFov) > 0.2) {
+        this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-10 * dt));
         this.camera.updateProjectionMatrix();
       }
       return;
@@ -1768,9 +2352,11 @@ export class DownhillGameEngine {
       const lookAheadX = getTrackCenterX(b.z - 34, this.trackId);
       const lookAheadY = getGroundInfo(lookAheadX, b.z - 34, this.trackId).height;
       this._desiredCamPos.set(b.x + 3.6 + sway, b.y + 3.4 + lift, b.z + 6.2);
+      this.clampCameraLineOfSight(this._desiredCamPos, b.x, b.y + 1.0, b.z, 1.6);
       this._desiredCamTarget.set(lookAheadX * 0.65, lookAheadY + 0.8, b.z - 28);
       const damp = 1 - Math.exp(-2.8 * dt);
       this._camPos.lerp(this._desiredCamPos, damp);
+      this.clampCameraLineOfSight(this._camPos, b.x, b.y + 1.0, b.z, 1.45);
       this._camTarget.lerp(this._desiredCamTarget, damp);
       this.camera.position.copy(this._camPos);
       this.camera.lookAt(this._camTarget);
@@ -1785,9 +2371,10 @@ export class DownhillGameEngine {
       const sx = shakeAmt * (Math.random() - 0.5) * 2;
       const sy = shakeAmt * (Math.random() - 0.5) * 2;
       const headDrop = b.pumping ? -0.14 : -b.suspensionFront * 0.09;
+      const fpsFloor = this.getMinCameraFloor(b.x - fwdX * 0.05, b.z - fwdZ * 0.05, 1.15);
       this.camera.position.set(
         b.x - fwdX * 0.05 + sx,
-        b.y + 1.46 + headDrop + sy,
+        Math.max(fpsFloor, b.y + 1.46 + headDrop + sy),
         b.z - fwdZ * 0.05,
       );
       this._camTarget.set(
@@ -1796,7 +2383,7 @@ export class DownhillGameEngine {
         b.z + fwdZ * 8.2,
       );
       this.camera.lookAt(this._camTarget);
-      const targetFov = 74 + Math.max(0, (b.speed - 12) * 0.6);
+      const targetFov = 74 + fovBonus * 0.65 + Math.max(0, (b.speed - 12) * 0.6);
       if (Math.abs(this.camera.fov - targetFov) > 0.05) {
         this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-8 * dt));
         this.camera.updateProjectionMatrix();
@@ -1804,11 +2391,12 @@ export class DownhillGameEngine {
       return;
     }
 
-    // Tighter, visceral athletic chase camera for winding switchbacks & berms
+    // Tighter, visceral athletic chase camera that stays strictly above valley banks & crests
     const dist = 6.2 + Math.min(2.2, b.speed * 0.075);
     const height = 3.15 + Math.min(1.2, b.airTime * 0.55);
 
     this._desiredCamPos.set(b.x - fwdX * dist, b.y + height, b.z - fwdZ * dist);
+    this.clampCameraLineOfSight(this._desiredCamPos, b.x, b.y + 1.1, b.z, 1.6);
     this._desiredCamTarget.set(b.x + fwdX * 10.5, b.y - 0.7, b.z + fwdZ * 10.5);
 
     const posAlpha = 1 - Math.exp(-8.5 * dt);
@@ -1816,16 +2404,23 @@ export class DownhillGameEngine {
     this._camPos.lerp(this._desiredCamPos, posAlpha);
     this._camTarget.lerp(this._desiredCamTarget, tgtAlpha);
 
+    // Hard safety clamp after interpolation so rapid hairpins/drops can NEVER push camera under the map
+    this.clampCameraLineOfSight(this._camPos, b.x, b.y + 1.05, b.z, 1.35);
+
     const shakeAmt = b.trauma * b.trauma * 0.42;
     const shakeX = shakeAmt * (Math.random() - 0.5) * 2;
     const shakeY = shakeAmt * (Math.random() - 0.5) * 2;
+    const finalY = Math.max(
+      this.getMinCameraFloor(this._camPos.x + shakeX, this._camPos.z, 1.05),
+      this._camPos.y + shakeY,
+    );
 
-    this.camera.position.set(this._camPos.x + shakeX, this._camPos.y + shakeY, this._camPos.z);
+    this.camera.position.set(this._camPos.x + shakeX, finalY, this._camPos.z);
     this.camera.lookAt(this._camTarget);
-    // Subtle horizon bank matching bike lean inside berms
-    this.camera.rotateZ(b.roll * -0.14);
+    // Very subtle horizon bank responding to the rider's actual lean
+    this.camera.rotateZ(b.roll * -0.06);
 
-    const targetFov = 58 + Math.max(0, (b.speed - 12) * 0.72) + (b.grounded ? 0 : 2.5);
+    const targetFov = 58 + fovBonus + Math.max(0, (b.speed - 12) * 0.72) + (b.grounded ? 0 : 2.5);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-6 * dt));
       this.camera.updateProjectionMatrix();
@@ -1866,7 +2461,8 @@ export class DownhillGameEngine {
       } else if (ev.type === 'splash') {
         this.wetness = Math.min(1, this.wetness + 0.65);
         this.audio.playSplash(ev.intensity);
-        this.spawnDust(this.bike.x, this.bike.y, this.bike.z, 12, 3.6, 2.4, this._waterColor);
+        this.spawnDust(this.bike.x, this.bike.y, this.bike.z, 16, 4.2, 2.8, this._waterColor);
+        this.spawnRipple(this.bike.x, this.bike.y + 0.08, this.bike.z);
       } else if (ev.type === 'fork_risk') {
         this.audio.playGate();
         this.gamepad.triggerRumble(0.3, 0.45, 100, this.gamepadSettings);
@@ -2014,46 +2610,109 @@ export class DownhillGameEngine {
       this.callbacks.onGamepadStatusChange(st);
     }
 
-    // Handle global controller UI/action triggers
-    if (padFrame.backPressed && this.modalOpen && this.callbacks.onCloseModals?.()) {
+    // While user is remapping a button in GamepadModal, suppress ALL actions & navigation
+    if (this.gamepadRebinding) {
+      this.clearHeldInputs();
+      this.mergedInput.steerAnalog = undefined;
+      this.mergedInput.throttleAnalog = undefined;
+      this.mergedInput.brakeRearAnalog = undefined;
+      this.mergedInput.brakeFrontAnalog = undefined;
+      this.mergedInput.leanAnalog = undefined;
       return;
     }
-    if (padFrame.garageTogglePressed && (this.phase === 'title' || this.phase === 'paused')) {
-      this.callbacks.onToggleGarage?.();
+
+    const inMenuOrModal = this.modalOpen || this.phase !== 'playing';
+    if (inMenuOrModal) {
+      // Dedicated UI navigation & selection (prevents D-Up/D-Down from toggling weather/garage in menus!)
+      if (padFrame.navUpPressed) this.callbacks.onGamepadNav?.('up');
+      if (padFrame.navDownPressed) this.callbacks.onGamepadNav?.('down');
+      if (padFrame.navLeftPressed) this.callbacks.onGamepadNav?.('left');
+      if (padFrame.navRightPressed) this.callbacks.onGamepadNav?.('right');
+
+      if (padFrame.backPressed) {
+        if (this.modalOpen && this.callbacks.onCloseModals?.()) return;
+        if (this.phase === 'paused' && !this.photoMode) {
+          this.togglePause();
+          return;
+        }
+        if (this.phase === 'paused' && this.photoMode) {
+          this.callbacks.onCloseModals?.();
+          return;
+        }
+      }
+
+      if (padFrame.pausePressed) {
+        if (this.modalOpen && this.callbacks.onCloseModals?.()) return;
+        if (this.phase === 'paused') {
+          this.togglePause();
+          return;
+        }
+      }
+
+      if (padFrame.confirmPressed) {
+        // First try activating whatever UI control is focused via D-Pad / Stick
+        if (this.callbacks.onGamepadConfirm?.()) {
+          return;
+        }
+        if (!this.modalOpen) {
+          if (this.phase === 'title') {
+            this.startRun();
+            return;
+          }
+          if (this.phase === 'paused') {
+            this.togglePause();
+            return;
+          }
+          if (this.phase === 'victory' || this.phase === 'gameover') {
+            this.callbacks.onConfirmModal?.();
+            return;
+          }
+        }
+      }
+
+      // Never leak menu navigation or trigger holds into the bike physics
+      this.mergedInput.left = this.input.left;
+      this.mergedInput.right = this.input.right;
+      this.mergedInput.accelerate = this.input.accelerate;
+      this.mergedInput.brake = this.input.brake;
+      this.mergedInput.frontBrake = this.input.frontBrake;
+      this.mergedInput.sprint = this.input.sprint;
+      this.mergedInput.pump = this.input.pump;
+      this.mergedInput.manual = this.input.manual;
+      this.mergedInput.tabletop = this.input.tabletop;
+      this.mergedInput.barspinPressed = this.input.barspinPressed;
+      this.mergedInput.nohanderHeld = this.input.nohanderHeld;
+      this.mergedInput.tailwhipPressed = this.input.tailwhipPressed;
+      this.mergedInput.jumpHeld = this.input.jumpHeld;
+      this.mergedInput.jumpPressed = this.input.jumpPressed;
+      this.mergedInput.steerAnalog = undefined;
+      this.mergedInput.throttleAnalog = undefined;
+      this.mergedInput.brakeRearAnalog = undefined;
+      this.mergedInput.brakeFrontAnalog = undefined;
+      this.mergedInput.leanAnalog = undefined;
+      return;
     }
+
+    // Active gameplay controller triggers
     if (padFrame.weatherTogglePressed) {
       this.cycleWeather();
     }
-    if (padFrame.cameraTogglePressed && (this.phase === 'playing' || this.phase === 'paused')) {
+    if (padFrame.cameraTogglePressed) {
       this.toggleCameraMode();
     }
     if (padFrame.pausePressed) {
-      if (this.modalOpen && this.callbacks.onCloseModals?.()) return;
-      if (this.phase === 'playing' || this.phase === 'paused') {
-        this.togglePause();
-      }
+      this.togglePause();
+      return;
     }
-    if (padFrame.respawnPressed && this.phase === 'playing') {
+    if (padFrame.respawnPressed) {
       this.resetToCheckpoint();
-    }
-    if (padFrame.confirmPressed && !this.modalOpen) {
-      if (this.phase === 'title') {
-        this.startRun();
-        return;
-      }
-      if (this.phase === 'paused') {
-        this.togglePause();
-        return;
-      }
-      if (this.phase === 'victory' || this.phase === 'gameover') {
-        this.callbacks.onConfirmModal?.();
-        return;
-      }
     }
 
     // Merge keyboard/touch + analog gamepad channels cleanly (zero GC)
-    this.mergedInput.left = this.input.left || padFrame.steer < -0.1;
-    this.mergedInput.right = this.input.right || padFrame.steer > 0.1;
+    const analogTouch = this.touchSteer;
+    const hasTouchSteer = analogTouch !== undefined && Math.abs(analogTouch) > 0.04;
+    this.mergedInput.left = this.input.left || padFrame.steer < -0.1 || (hasTouchSteer && analogTouch < -0.1);
+    this.mergedInput.right = this.input.right || padFrame.steer > 0.1 || (hasTouchSteer && analogTouch > 0.1);
     this.mergedInput.accelerate = this.input.accelerate || padFrame.throttle > 0.08;
     this.mergedInput.brake = this.input.brake || padFrame.brakeRear > 0.08;
     this.mergedInput.frontBrake = this.input.frontBrake || padFrame.brakeFront > 0.08;
@@ -2066,7 +2725,8 @@ export class DownhillGameEngine {
     this.mergedInput.tailwhipPressed = this.input.tailwhipPressed;
     this.mergedInput.jumpHeld = this.input.jumpHeld || padFrame.jumpHeld;
     this.mergedInput.jumpPressed = this.input.jumpPressed || padFrame.jumpPressed;
-    this.mergedInput.steerAnalog = Math.abs(padFrame.steer) > 0.01 ? padFrame.steer : undefined;
+    this.mergedInput.steerAnalog =
+      Math.abs(padFrame.steer) > 0.01 ? padFrame.steer : hasTouchSteer ? analogTouch : undefined;
     this.mergedInput.throttleAnalog = padFrame.throttle > 0.01 ? padFrame.throttle : undefined;
     this.mergedInput.brakeRearAnalog = padFrame.brakeRear > 0.01 ? padFrame.brakeRear : undefined;
     this.mergedInput.brakeFrontAnalog = padFrame.brakeFront > 0.01 ? padFrame.brakeFront : undefined;
@@ -2184,12 +2844,28 @@ export class DownhillGameEngine {
           weather: this.weather,
           brakeGrade: this.bikeCustom.brakeGrade,
           forkGrade: this.bikeCustom.forkGrade,
+          reducedTreeDensity: this.graphicsSettings.treeDensity === 'reduced',
         },
       );
       if (this.weather === 'rain') {
         this.wetness = Math.min(1, this.wetness + rawDt * 0.14);
       } else {
         this.wetness = Math.max(0, this.wetness - rawDt * 0.22);
+      }
+      // Accumulate visible mud/grime on frame, tires & kit across mud zones; rinse slightly in water/rain
+      if (this.bike.grounded && this.bike.surface === 'mud') {
+        this.mudAmount = Math.min(1, this.mudAmount + rawDt * 0.22);
+      } else if (this.bike.grounded && this.bike.surface === 'water') {
+        this.mudAmount = Math.max(0, this.mudAmount - rawDt * 0.34);
+      } else if (this.weather === 'rain') {
+        this.mudAmount = Math.max(0, this.mudAmount - rawDt * 0.04);
+      }
+      applyBikeMud(this.bikeRig, this.mudAmount);
+
+      this.rippleSpawnCooldown = Math.max(0, this.rippleSpawnCooldown - rawDt);
+      if (this.bike.grounded && this.bike.surface === 'water' && this.bike.speed > 5.0 && this.rippleSpawnCooldown <= 0) {
+        this.rippleSpawnCooldown = 0.14;
+        this.spawnRipple(this.bike.x, this.bike.y + 0.08, this.bike.z);
       }
       this.input.jumpPressed = false;
       this.input.barspinPressed = false;
@@ -2261,6 +2937,7 @@ export class DownhillGameEngine {
       const brakingWet =
         (this.mergedInput.brake || this.mergedInput.frontBrake) &&
         (this.weather === 'rain' || this.bike.surface === 'water' || this.bike.surface === 'mud');
+      const riverProx = this.computeRiverProximity(this.bike.x, this.bike.z);
       this.audio.updateContinuous(
         true,
         this.bike.speed,
@@ -2271,6 +2948,7 @@ export class DownhillGameEngine {
         this.weather,
         rawDt,
         brakingWet,
+        riverProx,
       );
       this.syncBikeVisual(rawDt);
       this.updateGhost(this.bike.elapsedTime);
@@ -2279,6 +2957,28 @@ export class DownhillGameEngine {
         this.lastHudPushMs = now;
         this.pushHudNow();
       }
+    }
+
+    if (this.garageMode) {
+      this.dayClock += rawDt;
+      if (!this.garageAutoSpin && this.garageLastDragMs > 0 && now - this.garageLastDragMs > 6000) {
+        this.garageAutoSpin = true;
+      }
+      if (this.garageAutoSpin) {
+        this.garageTurntableAngle += rawDt * 0.28;
+      }
+      const horiz = Math.cos(this.garagePitch) * this.garageDist;
+      const py = this.garageTargetY + Math.sin(this.garagePitch) * this.garageDist;
+      const px = Math.sin(this.garageYaw) * horiz;
+      const pz = Math.cos(this.garageYaw) * horiz;
+      const alpha = 1 - Math.exp(-9 * rawDt);
+      this.camera.position.lerp(this._desiredCamPos.set(px, py, pz), alpha);
+      this._camTarget.lerp(this._desiredCamTarget.set(0, this.garageTargetY, 0), alpha);
+      this.camera.lookAt(this._camTarget);
+      this.syncBikeForGarage(rawDt);
+      this.renderer.render(this.scene, this.camera);
+      this.scheduleNextFrame();
+      return;
     }
 
     this.updateParticles(rawDt);
@@ -2332,6 +3032,52 @@ export class DownhillGameEngine {
 
   private updateLivingWorld(dt: number): void {
     this.dayClock += dt;
+
+    // Synchronize GPU wind shader across trees, shrubs, flowers & trail-edge grass tufts
+    this.windUniforms.uTime.value = this.dayClock;
+
+    // Animate drifting clouds & twinkling stars on sky dome
+    if (this.skyDome) {
+      const sMat = this.skyDome.material as THREE.ShaderMaterial;
+      if (sMat.uniforms?.uTime) sMat.uniforms.uTime.value = this.dayClock;
+    }
+
+    // Animate scrolling flowing water normal map underneath bridges
+    this.textures.waterNormal.offset.x = (this.dayClock * 0.38) % 1;
+    this.textures.waterNormal.offset.y = (this.dayClock * 0.07) % 1;
+
+    // Gentle valley mist wisp drift across river ravines
+    for (let i = 0; i < this.fogWisps.length; i++) {
+      const w = this.fogWisps[i];
+      const baseX = Number(w.userData.baseX ?? w.position.x);
+      const ph = Number(w.userData.phase ?? 0);
+      w.position.x = baseX + Math.sin(this.dayClock * 0.18 + ph) * 5.2;
+    }
+
+    // Dynamic rain wetness PBR lookdev (wet dirt, damp wood planks, glossy wet bike clearcoat)
+    if (this.terrainMat) {
+      this.terrainMat.roughness = 0.96 - this.wetness * 0.34;
+    }
+    for (let i = 0; i < this.bridgeDeckMats.length; i++) {
+      this.bridgeDeckMats[i].roughness = 0.92 - this.wetness * 0.44;
+    }
+    if (this.bikeRig?.frameMat && this.mudAmount < 0.04) {
+      this.bikeRig.frameMat.clearcoat = 0.92 + this.wetness * 0.08;
+      this.bikeRig.frameMat.clearcoatRoughness = Math.max(0.03, 0.1 - this.wetness * 0.07);
+    }
+    // Animate cascading alpine waterfalls and rising base mist
+    for (let i = 0; i < this.waterfallSheets.length; i++) {
+      const m = this.waterfallSheets[i].material as THREE.MeshPhysicalMaterial;
+      if (m.normalMap) {
+        m.normalMap.offset.y = (this.dayClock * 1.45) % 1;
+      }
+    }
+    for (let i = 0; i < this.waterfallMists.length; i++) {
+      const mist = this.waterfallMists[i];
+      const ph = Number(mist.userData.mistPhase ?? 0);
+      const pulse = 0.88 + Math.sin(this.dayClock * 2.2 + ph) * 0.14;
+      mist.scale.setScalar(pulse);
+    }
 
     // Optional dynamic weather cycle (every ~45s)
     if (this.graphicsSettings.dynamicWeather && this.phase === 'playing') {
@@ -2387,30 +3133,39 @@ export class DownhillGameEngine {
       }
     }
 
-    // Shimmering mountain streams
+    // Shimmering mountain streams underneath bridges
     for (let i = 0; i < this.streamMeshes.length; i++) {
-      const mat = this.streamMeshes[i].material as THREE.MeshStandardMaterial;
-      mat.opacity = 0.66 + Math.sin(this.dayClock * 3.5 + i) * 0.1;
+      const mat = this.streamMeshes[i].material as THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial;
+      mat.opacity = 0.76 + Math.sin(this.dayClock * 3.5 + i) * 0.08;
     }
 
-    // Live AI rival cyclists riding smoothly down the mountain
+    // Live AI rival cyclists following slope pitch and perpendicular lane offset
     for (let i = 0; i < this.aiRiders.length; i++) {
       const ai = this.aiRiders[i];
       if (this.phase === 'playing') {
         ai.z -= ai.speed * dt;
         if (ai.z < -this.track.config.length + 30) {
-          ai.z = -18 - i * 35;
+          ai.z = -52 - i * 68;
         }
       }
       ai.phase += dt * (ai.speed * 0.45);
-      const ax = getTrackCenterX(ai.z, this.trackId) + ai.laneOffset;
-      const ay = getGroundInfo(ax, ai.z, this.trackId, this.track.ramps, this.track.puddles).height;
       const ayaw = getTrackTangentYaw(ai.z, this.trackId);
+      const nx = Math.cos(ayaw);
+      const nz = Math.sin(ayaw);
+      const ax = getTrackCenterX(ai.z, this.trackId) + ai.laneOffset * nx;
+      const az = ai.z + ai.laneOffset * nz;
+      const ay = getGroundInfo(ax, az, this.trackId).height;
+      const yAhead = getGroundInfo(getTrackCenterX(ai.z - 2.0, this.trackId), ai.z - 2.0, this.trackId).height;
+      const yBehind = getGroundInfo(getTrackCenterX(ai.z + 2.0, this.trackId), ai.z + 2.0, this.trackId).height;
+      const pitch = Math.atan2(yAhead - yBehind, 4.0) * 0.78;
       const nextYaw = getTrackTangentYaw(ai.z - 4, this.trackId);
       const lean = Math.max(-0.42, Math.min(0.42, (nextYaw - ayaw) * 2.2));
-      ai.rig.root.position.set(ax, ay, ai.z);
+      ai.rig.root.position.set(ax, ay, az);
       ai.rig.root.rotation.y = -ayaw;
+      ai.rig.bodyPivot.rotation.order = 'YXZ';
+      ai.rig.bodyPivot.rotation.x = pitch;
       ai.rig.bodyPivot.rotation.z = lean;
+      ai.rig.forkPivot.rotation.y = -lean * 0.35;
       updateBikeRigPose(
         ai.rig,
         ai.phase,

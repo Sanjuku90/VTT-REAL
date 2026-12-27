@@ -1,5 +1,5 @@
 import { BIKE_PRESETS } from './bikes';
-import { getGroundInfo, getTrackCenterX, getTrackElevation, getTrackTangentYaw } from './tracks';
+import { getBridgeAtZ, getGroundInfo, getTrackCenterX, getTrackElevation, getTrackTangentYaw } from './tracks';
 import type {
   BikePreset,
   BikeState,
@@ -18,6 +18,7 @@ export interface PhysicsModifiers {
   weather?: WeatherMode;
   brakeGrade?: 'standard' | 'race';
   forkGrade?: 'standard' | 'factory';
+  reducedTreeDensity?: boolean;
 }
 
 export const MAX_CRASHES = 5;
@@ -175,6 +176,120 @@ export function respawnAtCheckpoint(state: BikeState, track: TrackData): void {
   state.suspensionRear = 0.32;
 }
 
+function isSpotBlocked(
+  x: number,
+  z: number,
+  track: TrackData,
+  pad = 1.25,
+): boolean {
+  for (let i = 0; i < track.obstacles.length; i++) {
+    const o = track.obstacles[i];
+    if (Math.abs(o.z - z) > (o.halfLength ?? o.radius) + pad + 0.5) continue;
+    if (Math.hypot(x - o.x, z - o.z) < (o.halfLength ?? o.radius) + pad) return true;
+  }
+  for (let i = 0; i < track.scenicRocks.length; i++) {
+    const r = track.scenicRocks[i];
+    if (Math.abs(r.z - z) > r.radius + pad + 0.5) continue;
+    if (Math.hypot(x - r.x, z - r.z) < r.radius + pad) return true;
+  }
+  for (let i = 0; i < track.scenicTrees.length; i++) {
+    const t = track.scenicTrees[i];
+    if (Math.abs(t.z - z) > pad + 1.0) continue;
+    if (Math.hypot(x - t.x, z - t.z) < t.radius + pad) return true;
+  }
+  for (let i = 0; i < track.checkpoints.length; i++) {
+    const cp = track.checkpoints[i];
+    if (Math.abs(cp.z - z) > 1.8) continue;
+    const halfSpan = cp.halfWidth * 0.95;
+    const nx = Math.cos(cp.yaw);
+    const nz = Math.sin(cp.yaw);
+    for (const side of [-1, 1] as const) {
+      if (Math.hypot(x - (cp.x + side * halfSpan * nx), z - (cp.z + side * halfSpan * nz)) < pad + 0.4) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Respawn right where the collision happened, shifted laterally onto clear trail surface if blocked. */
+export function respawnAtCrashSite(state: BikeState, track: TrackData): void {
+  const trackId = track.config.id;
+  const rawZ = state.lastCrashZ ?? state.z;
+  const targetZ = Math.max(track.finishZ + 8, Math.min(0, rawZ));
+  const centerX = getTrackCenterX(targetZ, trackId);
+  const targetYaw = getTrackTangentYaw(targetZ, trackId);
+  const groundAtCenter = getGroundInfo(centerX, targetZ, trackId, track.ramps, track.puddles);
+  const maxSafeOffset = Math.max(0.8, groundAtCenter.halfWidth - 1.1);
+  const desiredX = state.lastCrashX ?? state.x;
+  const clampedOffset = Math.max(-maxSafeOffset, Math.min(maxSafeOffset, desiredX - centerX));
+
+  let targetX = centerX + clampedOffset;
+  if (isSpotBlocked(targetX, targetZ, track)) {
+    // Walk smoothly toward centerline until clear so the rider never respawns trapped in an obstacle
+    let found = false;
+    for (const frac of [0.65, 0.35, 0]) {
+      const candidateX = centerX + clampedOffset * frac;
+      if (!isSpotBlocked(candidateX, targetZ, track)) {
+        targetX = candidateX;
+        found = true;
+        break;
+      }
+    }
+    if (!found) targetX = centerX;
+  }
+
+  const targetY = getGroundInfo(targetX, targetZ, trackId, track.ramps, track.puddles).height;
+
+  state.x = targetX;
+  state.y = targetY;
+  state.z = targetZ;
+  state.yaw = targetYaw;
+  state.speed = 0;
+  state.vx = 0;
+  state.vz = 0;
+  state.vy = 0;
+  state.pitch = 0;
+  state.roll = 0;
+  state.whipAngle = 0;
+  state.tabletopAngle = 0;
+  state.flipAccum = 0;
+  state.barspinAngle = 0;
+  state.barspinTimer = 0;
+  state.noHanderActive = false;
+  state.noHanderTimer = 0;
+  state.noHanderUsedInAir = false;
+  state.tailwhipAngle = 0;
+  state.tailwhipTimer = 0;
+  state.tailwhipUsedInAir = false;
+  state.airTricks = [];
+  state.airTrickPoints = 0;
+  state.barspinUsedInAir = false;
+  state.tabletopUsedInAir = false;
+  state.recoveryTimer = 0;
+  state.timeScale = 1.0;
+  state.grounded = true;
+  state.crashed = false;
+  state.crashTimer = 0;
+  state.airTime = 0;
+  state.drifting = false;
+  state.stoppie = false;
+  state.pumping = false;
+  state.manualActive = false;
+  state.manualTimer = 0;
+  state.wheelieActive = false;
+  state.weightShift = 0;
+  state.speedWobble = 0;
+  state.coyoteTimer = COYOTE_TIME;
+  state.jumpBufferTimer = 0;
+  state.stamina = Math.max(state.stamina, 0.72);
+  state.squashY = 0.88;
+  state.suspensionFront = 0.3;
+  state.suspensionRear = 0.32;
+  state.lastCrashX = undefined;
+  state.lastCrashZ = undefined;
+}
+
 export function stepBikePhysics(
   state: BikeState,
   input: InputState,
@@ -285,7 +400,7 @@ export function stepBikePhysics(
         state.failed = true;
         eventsOut.push({ type: 'gameover', intensity: 1 });
       } else {
-        respawnAtCheckpoint(state, track);
+        respawnAtCrashSite(state, track);
         eventsOut.push({ type: 'respawn', intensity: 0.7 });
       }
     }
@@ -355,12 +470,12 @@ export function stepBikePhysics(
     }
   }
 
-  // Berm exit carve boost: carving cleanly on banked outside wall speeds you up!
+  // Berm exit carve boost: carving cleanly INTO the banked outside wall speeds you up!
   const carvingBerm =
     state.grounded &&
-    Math.abs(prevGround.bankSlope) > 0.12 &&
+    Math.abs(prevGround.bankSlope) > 0.1 &&
     prevGround.distFromCenter > prevGround.halfWidth * 0.45 &&
-    Math.sign(steerInput) === Math.sign(prevGround.bankSlope) &&
+    Math.sign(steerInput) === -Math.sign(prevGround.bankSlope) &&
     brakeRear < 0.25 &&
     state.speed > 11;
   if (carvingBerm && state.bermBoostTimer <= 0.15) {
@@ -397,17 +512,17 @@ export function stepBikePhysics(
       state.speed > 5.5 &&
       !isOffTrail,
   );
-  state.wheelieActive = Boolean(state.manualActive && throttle > 0.2);
+  // Manual (dedicated manual/lean-back button only — throttle/Gaz never triggers wheelie tricks)
+  state.wheelieActive = false;
   if (state.manualActive) {
     state.manualTimer += dt;
     state.flowTimer = Math.max(state.flowTimer, 1.8);
     if (state.manualTimer > 0.35) {
-      state.score += Math.round(dt * (state.wheelieActive ? 120 : 95));
+      state.score += Math.round(dt * 95);
     }
   } else if (state.manualTimer > 0.85 && state.grounded) {
-    const isWheelie = throttle > 0.2;
-    const pts = isWheelie ? 190 : 140;
-    const name = isWheelie ? 'Wheelie' : 'Manual';
+    const pts = 140;
+    const name = 'Manual';
     state.flowCombo = Math.min(8, state.flowCombo + 1);
     state.bestFlowCombo = Math.max(state.bestFlowCombo, state.flowCombo);
     state.flowTimer = FLOW_WINDOW;
@@ -447,15 +562,15 @@ export function stepBikePhysics(
           ? 34.8 + bike.maxSpeedBonus + tireDrySpeedBonus
           : 27.8 + bike.maxSpeedBonus + pumpBonus + tireDrySpeedBonus;
 
-  // Dual independent brakes: realistic weight transfer, rear skid, front fork dive & lockup washout
+  // Dual independent brakes: controlled stopping power & stable rear skid without snapping off-trail
   state.drifting = Boolean(
-    state.grounded && brakeRear > 0.35 && state.speed > 5.0 && (Math.abs(steerInput) > 0.1 || isMud || isWater),
+    state.grounded && brakeRear > 0.35 && state.speed > 5.0 && (Math.abs(steerInput) > 0.22 || isMud || isWater),
   );
   state.stoppie = Boolean(
     state.grounded && brakeFront > 0.55 && state.speed > 4.5 && !state.drifting && !state.manualActive,
   );
 
-  // Over-braking front wheel hard while turning hard on loose/wet surface washes out front wheel!
+  // Mild front-wheel tug in Sim mode on wet/loose turns (without throwing the bike off-trail)
   if (
     isSim &&
     state.grounded &&
@@ -464,9 +579,9 @@ export function stepBikePhysics(
     state.speed > 13.5 &&
     (isMud || isWater || isRoots)
   ) {
-    state.speed *= 0.82;
-    state.yaw += steerInput * 2.1 * dt;
-    state.trauma = Math.min(0.45, state.trauma + 0.16);
+    state.speed *= 0.88;
+    state.yaw += steerInput * 0.75 * dt;
+    state.trauma = Math.min(0.45, state.trauma + 0.14);
   }
 
   // Speed-induced wobble on rough terrain (stabilized by DH geometry & factory suspension)
@@ -478,11 +593,11 @@ export function stepBikePhysics(
     state.yaw += state.speedWobble * dt * 1.4;
   }
 
-  // Real cornering steer rate: agile at trail speed, stiffer at top speed, rear brake rotates bike into hairpins
+  // Real cornering steer rate: smooth & predictable even under heavy braking
   const speedSteerFactor = 1 - Math.min(0.58, state.speed / 44);
   const steerRate = state.grounded
     ? state.drifting
-      ? 3.35 * (isMud || isWater ? 1.22 : 1.0)
+      ? 1.95 * (1 - Math.min(0.4, state.speed / 45)) * (isMud || isWater ? 1.08 : 1.0)
       : 2.65 * speedSteerFactor * bike.gripMult
     : 0.72;
   state.yaw += steerInput * steerRate * dt;
@@ -512,16 +627,16 @@ export function stepBikePhysics(
     state.stamina = Math.min(1, state.stamina + dt * recharge);
   }
 
-  // Realistic rolling resistance & surface-scaled dual braking (+ bike/component brake power)
-  const surfaceBrakeGrip = isMud ? 0.55 : isWater ? 0.62 : isRoots ? 0.72 : isOffTrail ? 0.8 : 1.0;
+  // Realistic rolling resistance & strong, progressive dual braking (+ bike/component brake power)
+  const surfaceBrakeGrip = isMud ? 0.7 : isWater ? 0.74 : isRoots ? 0.82 : isOffTrail ? 0.86 : 1.0;
   const brakePower = bike.brakeMult * brakeUpgradeMult;
   if (state.grounded) {
     if (brakeRear > 0.04) {
-      const rearEff = brakeRear > 0.75 ? 0.84 : 1.0;
-      accel -= (state.drifting ? 9.5 : 15.0 * rearEff) * brakeRear * surfaceBrakeGrip * tireWetGripMult * brakePower;
+      const rearEff = brakeRear > 0.75 ? 0.94 : 1.0;
+      accel -= (state.drifting ? 16.5 : 19.5 * rearEff) * brakeRear * surfaceBrakeGrip * tireWetGripMult * brakePower;
     }
     if (brakeFront > 0.04) {
-      accel -= 24.0 * brakeFront * surfaceBrakeGrip * Math.min(1.25, tireWetGripMult) * brakePower;
+      accel -= 26.5 * brakeFront * surfaceBrakeGrip * Math.min(1.25, tireWetGripMult) * brakePower;
     }
   }
 
@@ -567,15 +682,16 @@ export function stepBikePhysics(
 
   const targetVx = Math.sin(state.yaw) * state.speed;
   const targetVz = -Math.cos(state.yaw) * state.speed;
-  // Real tire slip-angle grip: faster cornering breaks rear loose progressively
-  const overSpeedSlip = state.grounded && Math.abs(steerInput) > 0.4 ? Math.max(0.55, 1 - state.speed * 0.016) : 1.0;
+  // Tire slip-angle grip: keeps strong directional tracking under hard braking so bike stays on trail
+  const overSpeedSlip = state.grounded && Math.abs(steerInput) > 0.4 ? Math.max(0.62, 1 - state.speed * 0.013) : 1.0;
   let grip = state.grounded
-    ? (state.drifting ? 3.2 : 9.4 * bike.gripMult * tireWetGripMult * overSpeedSlip)
+    ? (state.drifting ? 5.8 : 9.6 * bike.gripMult * tireWetGripMult * overSpeedSlip)
     : 0.9;
-  if (state.grounded && isMud) grip *= 0.52;
-  if (state.grounded && isWater) grip *= 0.62;
-  if (state.grounded && isRoots) grip *= 0.72;
-  if (state.grounded && isRain) grip *= 0.85;
+  if (state.grounded && isMud) grip *= 0.65;
+  if (state.grounded && isWater) grip *= 0.72;
+  if (state.grounded && isRoots) grip *= 0.78;
+  if (state.grounded && isRain) grip *= 0.88;
+  if (state.grounded && state.drifting) grip = Math.max(3.4, grip);
   if (carvingBerm) grip *= 1.38;
   const gripAlpha = 1 - Math.exp(-grip * dt);
   state.vx += (targetVx - state.vx) * gripAlpha;
@@ -583,24 +699,73 @@ export function stepBikePhysics(
 
   const nextX = state.x + state.vx * dt;
   const nextZ = state.z + state.vz * dt;
-  const groundAtNext = getGroundInfo(nextX, nextZ, trackId, track.ramps, track.puddles);
+  let groundAtNext = getGroundInfo(nextX, nextZ, trackId, track.ramps, track.puddles);
 
-  state.x = nextX;
-  state.z = nextZ;
+  // Prevent teleporting vertically onto the side wall of a tall ramp!
+  if (
+    state.grounded &&
+    prevGround.surface !== 'ramp' &&
+    groundAtNext.surface === 'ramp' &&
+    groundAtNext.height > state.y + 0.42
+  ) {
+    // Bounce cleanly off the ramp timber side instead of snapping on top
+    state.x -= state.vx * dt * 1.4;
+    state.vx *= -0.45;
+    state.speed *= 0.86;
+    state.trauma = Math.min(0.45, state.trauma + 0.14);
+    groundAtNext = getGroundInfo(state.x, nextZ, trackId, track.ramps, track.puddles);
+    state.z = nextZ;
+  } else {
+    state.x = nextX;
+    state.z = nextZ;
+  }
 
   // Water splash event on entering a puddle
   if (state.grounded && prevGround.surface !== 'water' && groundAtNext.surface === 'water') {
     eventsOut.push({ type: 'splash', intensity: Math.min(1, state.speed / 24) });
   }
 
-  const hardLimit = groundAtNext.halfWidth + 7.2;
   const centerAtNext = getTrackCenterX(state.z, trackId);
   const relX = state.x - centerAtNext;
-  if (Math.abs(relX) > hardLimit) {
-    state.x = centerAtNext + Math.sign(relX) * hardLimit;
-    state.vx *= -0.25;
-    state.yaw = idealYaw - Math.sign(relX) * 0.25;
-    state.speed = Math.max(5, state.speed * 0.85);
+  const slopeDxDzNext = (getTrackCenterX(state.z - 1.0, trackId) - getTrackCenterX(state.z + 1.0, trackId)) * 0.5;
+  const perpScaleNext = Math.min(2.6, Math.hypot(1, slopeDxDzNext));
+  const perpDx = relX / perpScaleNext;
+
+  // Solid bridge guardrail collision: keep the rider on the bridge deck with clean sliding
+  const activeBridge = getBridgeAtZ(state.z, trackId);
+  if (activeBridge && state.y < getTrackElevation(state.z, trackId) + 1.45) {
+    const railLimit = activeBridge.width * 0.5 - 0.52;
+    if (Math.abs(perpDx) > railLimit) {
+      const side = Math.sign(perpDx);
+      const clampedPerp = side * railLimit;
+      state.x = centerAtNext + clampedPerp * perpScaleNext;
+      const nx = (side * 1) / perpScaleNext;
+      const nz = (-side * slopeDxDzNext) / perpScaleNext;
+      const vOut = state.vx * nx + state.vz * nz;
+      if (vOut > 0) {
+        state.vx -= vOut * 1.2 * nx;
+        state.vz -= vOut * 1.2 * nz;
+      }
+      state.yaw = idealYaw - side * 0.14;
+      state.speed = Math.max(0, state.speed * 0.9);
+      state.trauma = Math.min(0.45, state.trauma + 0.1);
+      groundAtNext = getGroundInfo(state.x, state.z, trackId, track.ramps, track.puddles);
+    }
+  } else {
+    const hardLimit = groundAtNext.halfWidth + 7.2;
+    if (Math.abs(perpDx) > hardLimit) {
+      const side = Math.sign(perpDx);
+      state.x = centerAtNext + side * hardLimit * perpScaleNext;
+      const nx = (side * 1) / perpScaleNext;
+      const nz = (-side * slopeDxDzNext) / perpScaleNext;
+      const vOut = state.vx * nx + state.vz * nz;
+      if (vOut > 0) {
+        state.vx -= vOut * 1.15 * nx;
+        state.vz -= vOut * 1.15 * nz;
+      }
+      state.yaw = idealYaw - side * 0.2;
+      state.speed = Math.max(0, state.speed * 0.88);
+    }
   }
 
   // Fork line selection detection (risky black line vs safe line)
@@ -784,8 +949,8 @@ export function stepBikePhysics(
       eventsOut.push({ type: 'trick', intensity: 0.6, label: 'Whip', points: 150 });
     }
 
-    // Manual air flips (throttle = frontflip forward, rear brake = backflip backward, or right-stick Y)
-    const flipCmd = Math.abs(leanInput) > 0.2 ? -leanInput : throttle > 0.2 ? -1 : brakeRear > 0.2 ? 1 : 0;
+    // Manual air flips via right-stick Y (lean) or rear brake ONLY — throttle (Gaz) NEVER triggers flips!
+    const flipCmd = Math.abs(leanInput) > 0.2 ? -leanInput : brakeRear > 0.2 ? 1 : 0;
     if (flipCmd !== 0 && state.airTime > 0.06) {
       const spinSpeed = 5.8 * bike.spinRateMult;
       const prevTurns = Math.floor(Math.abs(state.flipAccum) / (Math.PI * 1.72));
@@ -929,8 +1094,30 @@ export function stepBikePhysics(
       (state.manualActive ? 0.36 : 0) -
       (state.pumping ? -0.08 : 0)
     : Math.max(-0.6, Math.min(0.6, -state.vy * 0.04)) + state.flipAccum;
+  let terrainTilt = 0;
+  if (state.grounded && state.surface !== 'bridge') {
+    const rightX = Math.cos(state.yaw);
+    const rightZ = Math.sin(state.yaw);
+    const hRight = getGroundInfo(
+      state.x + rightX * 0.42,
+      state.z + rightZ * 0.42,
+      trackId,
+      track.ramps,
+      track.puddles,
+    ).height;
+    const hLeft = getGroundInfo(
+      state.x - rightX * 0.42,
+      state.z - rightZ * 0.42,
+      trackId,
+      track.ramps,
+      track.puddles,
+    ).height;
+    terrainTilt = Math.max(-0.22, Math.min(0.22, Math.atan2(hRight - hLeft, 0.84)));
+  }
+  const speedRollBlend = Math.min(1, state.speed / 6);
   const targetRoll = state.grounded
-    ? -steerInput * Math.min(0.45, state.speed * 0.016) * (state.drifting ? 1.25 : 1) + prevGround.bankSlope * 0.72
+    ? -steerInput * Math.min(0.44, state.speed * 0.019) * (state.drifting ? 1.22 : 1) +
+      terrainTilt * (0.12 + 0.2 * speedRollBlend)
     : -steerInput * 0.42 + state.tabletopAngle;
 
   if (state.grounded) {
@@ -1001,28 +1188,136 @@ export function stepBikePhysics(
     return eventsOut;
   }
 
-  const bikeRadius = 0.52;
+  const bikeRadius = 0.44;
+  // On-trail obstacles: exact oriented-segment collision for fallen logs, circle for boulders
   for (let i = 0; i < track.obstacles.length; i++) {
     const obs = track.obstacles[i];
-    if (Math.abs(obs.z - state.z) > obs.radius + 1.5) continue;
-    const dx = state.x - obs.x;
-    const dz = state.z - obs.z;
-    const hitR = obs.radius + bikeRadius;
-    if (dx * dx + dz * dz < hitR * hitR && state.y < obs.y + obs.height * 0.85) {
-      triggerCrash(state, obs.x, obs.z, eventsOut);
-      return eventsOut;
+    if (Math.abs(obs.z - state.z) > (obs.halfLength ?? obs.radius) + 1.8) continue;
+    if (state.y >= obs.y + obs.height * 0.86) continue;
+
+    if (obs.kind === 'log') {
+      // Log mesh lies along local X axis after rotation.y = -obs.yaw -> world dir = (cos(yaw), sin(yaw))
+      const halfLen = obs.halfLength ?? 1.45;
+      const ax = Math.cos(obs.yaw);
+      const az = Math.sin(obs.yaw);
+      const relXLog = state.x - obs.x;
+      const relZLog = state.z - obs.z;
+      const proj = Math.max(-halfLen, Math.min(halfLen, relXLog * ax + relZLog * az));
+      const cxLog = obs.x + ax * proj;
+      const czLog = obs.z + az * proj;
+      const dx = state.x - cxLog;
+      const dz = state.z - czLog;
+      const hitR = obs.radius + bikeRadius;
+      if (dx * dx + dz * dz < hitR * hitR) {
+        triggerCrash(state, cxLog, czLog, eventsOut);
+        return eventsOut;
+      }
+    } else {
+      const dx = state.x - obs.x;
+      const dz = state.z - obs.z;
+      const hitR = obs.radius + bikeRadius * 0.9;
+      if (dx * dx + dz * dz < hitR * hitR) {
+        triggerCrash(state, obs.x, obs.z, eventsOut);
+        return eventsOut;
+      }
     }
   }
 
+  const pushAndSlide = (cx: number, cz: number, hitR: number, speedKeep: number) => {
+    const dx = state.x - cx;
+    const dz = state.z - cz;
+    const dist = Math.hypot(dx, dz) || 0.001;
+    const nx = dx / dist;
+    const nz = dz / dist;
+    state.x = cx + nx * (hitR + 0.08);
+    state.z = cz + nz * (hitR + 0.08);
+    const vInto = state.vx * nx + state.vz * nz;
+    if (vInto < 0) {
+      state.vx -= vInto * 1.15 * nx;
+      state.vz -= vInto * 1.15 * nz;
+    }
+    state.speed *= speedKeep;
+    state.trauma = Math.min(0.45, state.trauma + 0.14);
+  };
+
+  // Roadside scenic rocks collision (2-pass sliding solver prevents wedging between adjacent boulders!)
+  for (let pass = 0; pass < 2; pass++) {
+    let resolvedAny = false;
+    for (let i = 0; i < track.scenicRocks.length; i++) {
+      const rock = track.scenicRocks[i];
+      if (Math.abs(rock.z - state.z) > rock.radius + 1.6) continue;
+      if (state.y >= rock.y + rock.height * 0.9) continue;
+      const dx = state.x - rock.x;
+      const dz = state.z - rock.z;
+      const hitR = rock.radius * 0.98 + bikeRadius * 0.78;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < hitR * hitR) {
+        const dist = Math.sqrt(distSq) || 0.001;
+        const nx = dx / dist;
+        const nz = dz / dist;
+        const fwdDot = -(nx * Math.sin(state.yaw) - nz * Math.cos(state.yaw));
+        // Hard head-on slam crashes; light glancing brush or slow bump slides cleanly off
+        if (pass === 0 && fwdDot > 0.62 && state.speed > 8.5) {
+          triggerCrash(state, rock.x, rock.z, eventsOut);
+          return eventsOut;
+        }
+        pushAndSlide(rock.x, rock.z, hitR, 0.84);
+        resolvedAny = true;
+      }
+    }
+    if (!resolvedAny) break;
+  }
+
+  // Trees: match exact rendered density (no invisible trees when treeDensity === 'reduced'!)
+  const reducedTrees = Boolean(modifiers.reducedTreeDensity);
   for (let i = 0; i < track.scenicTrees.length; i++) {
+    if (reducedTrees && i % 2 === 1) continue;
     const tree = track.scenicTrees[i];
-    if (Math.abs(tree.z - state.z) > 2.0) continue;
+    if (Math.abs(tree.z - state.z) > 1.8) continue;
+    if (state.y >= tree.y + tree.height * 0.62) continue;
     const dx = state.x - tree.x;
     const dz = state.z - tree.z;
-    const hitR = tree.radius + bikeRadius;
-    if (dx * dx + dz * dz < hitR * hitR && state.y < tree.y + tree.height * 0.6) {
-      triggerCrash(state, tree.x, tree.z, eventsOut);
-      return eventsOut;
+    const hitR = tree.radius + 0.36;
+    const distSq = dx * dx + dz * dz;
+    if (distSq < hitR * hitR) {
+      const dist = Math.sqrt(distSq) || 0.001;
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const fwdDot = -(nx * Math.sin(state.yaw) - nz * Math.cos(state.yaw));
+      if (fwdDot > 0.5 && state.speed > 6.5) {
+        triggerCrash(state, tree.x, tree.z, eventsOut);
+        return eventsOut;
+      }
+      pushAndSlide(tree.x, tree.z, hitR, 0.72);
+    }
+  }
+
+  // Checkpoint arch timber posts collision (solid glancing deflection at low speed, crash head-on)
+  for (let i = 0; i < track.checkpoints.length; i++) {
+    const cp = track.checkpoints[i];
+    if (Math.abs(cp.z - state.z) > 1.5) continue;
+    if (state.y >= cp.y + 4.8) continue;
+    const halfSpan = cp.halfWidth * 0.95;
+    const nxPost = Math.cos(cp.yaw);
+    const nzPost = Math.sin(cp.yaw);
+    for (const side of [-1, 1] as const) {
+      const px = cp.x + side * halfSpan * nxPost;
+      const pz = cp.z + side * halfSpan * nzPost;
+      const dx = state.x - px;
+      const dz = state.z - pz;
+      const hitR = 0.34 + bikeRadius * 0.75;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < hitR * hitR) {
+        const dist = Math.sqrt(distSq) || 0.001;
+        const ncx = dx / dist;
+        const ncz = dz / dist;
+        const fwdDot = -(ncx * Math.sin(state.yaw) - ncz * Math.cos(state.yaw));
+        if (fwdDot > 0.52 && state.speed > 6.5) {
+          triggerCrash(state, px, pz, eventsOut);
+          return eventsOut;
+        }
+        pushAndSlide(px, pz, hitR, 0.76);
+      }
     }
   }
 
@@ -1036,6 +1331,8 @@ function triggerCrash(
   eventsOut: SimEvent[],
 ): void {
   state.crashed = true;
+  state.lastCrashX = state.x;
+  state.lastCrashZ = state.z;
   state.crashes += 1;
   state.flowCombo = 0;
   state.flowTimer = 0;

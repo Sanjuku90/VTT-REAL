@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_GAMEPAD_BINDINGS,
   formatButtonIndex,
@@ -23,19 +23,21 @@ interface GamepadModalProps {
     pressedButtons: number[];
   };
   onChange: (next: GamepadSettings) => void;
+  onRebindingChange?: (active: boolean) => void;
   onTestVibration: () => void;
   onClose: () => void;
 }
 
 const REMAPPABLE_ACTIONS: Array<{ action: GamepadAction; label: string }> = [
-  { action: 'jump', label: 'Sauter' },
+  { action: 'jump', label: 'Sauter / Valider' },
+  { action: 'back', label: 'Retour / Fermer' },
   { action: 'sprint', label: 'Sprint' },
   { action: 'barspin', label: 'Barspin' },
   { action: 'tabletop', label: 'Tabletop' },
   { action: 'manual', label: 'Manual' },
   { action: 'camera', label: 'Caméra' },
   { action: 'respawn', label: 'Retour PC' },
-  { action: 'weather', label: 'Météo' },
+  { action: 'weather', label: 'Météo (jeu)' },
   { action: 'garage', label: 'Garage' },
   { action: 'pause', label: 'Pause' },
 ];
@@ -76,6 +78,7 @@ export function GamepadModal({
   settings,
   getLiveAxes,
   onChange,
+  onRebindingChange,
   onTestVibration,
   onClose,
 }: GamepadModalProps) {
@@ -88,20 +91,57 @@ export function GamepadModal({
     pressedButtons: [] as number[],
   });
   const [rebinding, setRebinding] = useState<GamepadAction | null>(null);
+  const rebindArmedRef = useRef(false);
+
+  useEffect(() => {
+    onRebindingChange?.(rebinding !== null);
+    if (!rebinding) {
+      rebindArmedRef.current = false;
+    }
+    return () => {
+      onRebindingChange?.(false);
+    };
+  }, [onRebindingChange, rebinding]);
+
+  useEffect(() => {
+    if (!rebinding) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setRebinding(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rebinding]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       const snap = getLiveAxes();
       setLive(snap);
-      if (rebinding && snap.pressedButtons.length > 0) {
+      if (!rebinding) return;
+      // Wait until all buttons are released once before capturing a fresh press
+      if (!rebindArmedRef.current) {
+        if (snap.pressedButtons.length === 0) {
+          rebindArmedRef.current = true;
+        }
+        return;
+      }
+      if (snap.pressedButtons.length > 0) {
         const chosen = snap.pressedButtons[0];
-        onChange({
-          ...settings,
-          bindings: { ...settings.bindings, [rebinding]: chosen },
+        const prevBtn = settings.bindings?.[rebinding] ?? DEFAULT_GAMEPAD_BINDINGS[rebinding];
+        const nextBindings = { ...DEFAULT_GAMEPAD_BINDINGS, ...settings.bindings };
+        // Swap any conflicting action cleanly so no button binding is lost
+        (Object.keys(nextBindings) as GamepadAction[]).forEach((act) => {
+          if (act !== rebinding && nextBindings[act] === chosen) {
+            nextBindings[act] = prevBtn;
+          }
         });
+        nextBindings[rebinding] = chosen;
+        onChange({ ...settings, bindings: nextBindings });
         setRebinding(null);
       }
-    }, 60);
+    }, 50);
     return () => window.clearInterval(id);
   }, [getLiveAxes, onChange, rebinding, settings]);
 
@@ -128,7 +168,9 @@ export function GamepadModal({
               Manette
             </h2>
             <p className={`mt-1 text-xs ${status.connected ? 'text-[#9CD4B2]' : 'text-[#F6F1E7]/50'}`}>
-              {status.connected ? status.name : 'Aucune manette détectée'}
+              {status.connected
+                ? `${status.name} · Stick / Croix : naviguer · ${g.jump} : valider · ${g.back} : retour`
+                : 'Aucune manette détectée'}
             </p>
           </div>
           <button

@@ -46,6 +46,12 @@ body,
   text-shadow: 0 1px 8px rgba(8, 12, 10, 0.9);
 }
 
+body[data-pad-nav="true"] :is(button, a, input, select, [role="tab"], [role="button"]):focus {
+  outline: 2px solid #e8632b;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(232, 99, 43, 0.24);
+}
+
 
 @media (prefers-reduced-motion: reduce) {
   * {

@@ -8,8 +8,16 @@ import { RecordsModal } from './components/RecordsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { StatusModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
+import type { TrailMinimapData } from './components/TrailMinimap';
 import { loadBikeCustomization, saveBikeCustomization } from './game/bikes';
 import { loadGamepadSettings, persistGamepadSettings } from './game/gamepad';
+import {
+  activateFocusedControl,
+  adjustFocusedRange,
+  clearPadNavMode,
+  ensureInitialFocus,
+  navigateFocus,
+} from './game/gamepadUiNav';
 import {
   evaluateChallengesForRun,
   loadCompletedChallenges,
@@ -41,7 +49,7 @@ import type {
   WeatherMode,
 } from './game/types';
 
-const TRACK_IDS: TrackId[] = ['pins', 'granit', 'park', 'brumes'];
+const TRACK_IDS: TrackId[] = ['pins'];
 
 function readTrackRecord(trackId: TrackId): SavedTrackRecord | null {
   try {
@@ -77,9 +85,6 @@ function writeTrackRecord(trackId: TrackId, record: SavedTrackRecord): boolean {
 function readAllBestTimes(): Record<TrackId, number | null> {
   return {
     pins: readTrackRecord('pins')?.bestTime ?? null,
-    granit: readTrackRecord('granit')?.bestTime ?? null,
-    park: readTrackRecord('park')?.bestTime ?? null,
-    brumes: readTrackRecord('brumes')?.bestTime ?? null,
   };
 }
 
@@ -111,6 +116,24 @@ function updateElevationDot(
   el.setAttribute('cy', cy.toFixed(1));
 }
 
+function updateMinimapDot(
+  el: SVGCircleElement | null,
+  frac: number,
+  data: TrailMinimapData | null,
+): void {
+  if (!el || !data || data.points.length < 2) return;
+  const clamped = Math.max(0, Math.min(1, frac));
+  const scaled = clamped * (data.points.length - 1);
+  const idx = Math.min(data.points.length - 2, Math.floor(scaled));
+  const t = scaled - idx;
+  const a = data.points[idx];
+  const b = data.points[idx + 1];
+  const cx = a.x + (b.x - a.x) * t;
+  const cy = a.y + (b.y - a.y) * t;
+  el.setAttribute('cx', cx.toFixed(1));
+  el.setAttribute('cy', cy.toFixed(1));
+}
+
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<DownhillGameEngine | null>(null);
@@ -132,6 +155,8 @@ export default function App() {
   const distanceRef = useRef<HTMLSpanElement | null>(null);
   const riderDotRef = useRef<SVGCircleElement | null>(null);
   const ghostDotRef = useRef<SVGCircleElement | null>(null);
+  const minimapRiderDotRef = useRef<SVGCircleElement | null>(null);
+  const minimapGhostDotRef = useRef<SVGCircleElement | null>(null);
   const forkHintRef = useRef<HTMLDivElement | null>(null);
   const jumpCueRef = useRef<HTMLDivElement | null>(null);
   const tutorialHintRef = useRef<HTMLDivElement | null>(null);
@@ -154,6 +179,8 @@ export default function App() {
     distanceRef,
     riderDotRef,
     ghostDotRef,
+    minimapRiderDotRef,
+    minimapGhostDotRef,
     forkHintRef,
     jumpCueRef,
     tutorialHintRef,
@@ -173,6 +200,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [contextError, setContextError] = useState(false);
   const [elevationData, setElevationData] = useState<ElevationProfileData | null>(null);
+  const [minimapData, setMinimapData] = useState<TrailMinimapData | null>(null);
 
   const [bikeCustom, setBikeCustom] = useState<BikeCustomization>(loadBikeCustomization);
   const [gamepadSettings, setGamepadSettings] = useState<GamepadSettings>(loadGamepadSettings);
@@ -199,13 +227,28 @@ export default function App() {
   const bikeCategoryRef = useRef<BikeCustomization['category']>(bikeCustom.category);
   const completedChallengesRef = useRef<string[]>(completedChallenges);
   const elevationDataRef = useRef<ElevationProfileData | null>(null);
+  const minimapDataRef = useRef<TrailMinimapData | null>(null);
   const cupStateRef = useRef<CupState | null>(null);
 
   useEffect(() => {
     const anyModal = garageOpen || gamepadOpen || recordsOpen || settingsOpen;
     modalAnyOpenRef.current = anyModal;
     engineRef.current?.setModalOpen(anyModal);
-  }, [garageOpen, gamepadOpen, recordsOpen, settingsOpen]);
+    engineRef.current?.setGarageMode(garageOpen);
+    if (!gamepadOpen) {
+      engineRef.current?.setGamepadRebinding(false);
+    }
+    if (gamepadStatus.connected && (anyModal || phase !== 'playing')) {
+      const id = window.requestAnimationFrame(() => ensureInitialFocus());
+      return () => window.cancelAnimationFrame(id);
+    }
+  }, [garageOpen, gamepadOpen, recordsOpen, settingsOpen, gamepadStatus.connected, phase]);
+
+  useEffect(() => {
+    const onPointerDown = () => clearPadNavMode();
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, []);
 
   useEffect(() => {
     photoModeRef.current = photoMode;
@@ -234,6 +277,10 @@ export default function App() {
   useEffect(() => {
     elevationDataRef.current = elevationData;
   }, [elevationData]);
+
+  useEffect(() => {
+    minimapDataRef.current = minimapData;
+  }, [minimapData]);
 
   useEffect(() => {
     cupStateRef.current = cupState;
@@ -302,13 +349,23 @@ export default function App() {
     }
 
     const elevData = elevationDataRef.current;
+    const mmData = minimapDataRef.current;
     updateElevationDot(riderDotRef.current, hud.progress, elevData);
+    updateMinimapDot(minimapRiderDotRef.current, hud.progress, mmData);
     if (ghostDotRef.current) {
       if (hud.ghostProgress !== null && elevData) {
         updateElevationDot(ghostDotRef.current, hud.ghostProgress, elevData);
         ghostDotRef.current.setAttribute('opacity', '0.95');
       } else {
         ghostDotRef.current.setAttribute('opacity', '0');
+      }
+    }
+    if (minimapGhostDotRef.current) {
+      if (hud.ghostProgress !== null && mmData) {
+        updateMinimapDot(minimapGhostDotRef.current, hud.ghostProgress, mmData);
+        minimapGhostDotRef.current.setAttribute('opacity', '0.9');
+      } else {
+        minimapGhostDotRef.current.setAttribute('opacity', '0');
       }
     }
 
@@ -498,6 +555,13 @@ export default function App() {
             engineRef.current?.startRun();
           }
         },
+        onGamepadNav: (dir) => {
+          if ((dir === 'left' || dir === 'right') && adjustFocusedRange(dir)) {
+            return;
+          }
+          navigateFocus(dir);
+        },
+        onGamepadConfirm: () => activateFocusedControl(),
         getTrackRecord: readTrackRecord,
         saveTrackRecord: writeTrackRecord,
       },
@@ -505,6 +569,7 @@ export default function App() {
     engineRef.current = engine;
     engine.setGraphicsSettings(loadGraphicsSettings());
     setElevationData(engine.getTrackElevationsSample(42));
+    setMinimapData(engine.getTrackMinimapSample(72));
 
     if (params.get('autostart') === '1') {
       engine.startRun(false);
@@ -636,6 +701,10 @@ export default function App() {
     engineRef.current?.setTouchInput(key, value);
   }, []);
 
+  const handleTouchSteer = useCallback((steer: number | undefined) => {
+    engineRef.current?.setTouchSteer(steer);
+  }, []);
+
   const getLiveGamepadAxes = useCallback(() => {
     if (!engineRef.current) {
       return { steer: 0, throttle: 0, brakeRear: 0, brakeFront: 0, lean: 0, pressedButtons: [] };
@@ -667,6 +736,7 @@ export default function App() {
           selectedTrack={selectedTrack}
           gameMode={gameMode}
           bikeCategory={bikeCustom.category}
+          riderId={bikeCustom.riderId}
           bestTimes={bestTimes}
           completedChallengesCount={completedChallenges.length}
           totalChallengesCount={TRACK_CHALLENGES.length}
@@ -692,6 +762,7 @@ export default function App() {
           checkpointIndex={checkpointIndex}
           trackLength={TRACK_CONFIGS[selectedTrack].length}
           elevationData={elevationData}
+          minimapData={minimapData}
           showElevationProfile={graphicsSettings.showElevationProfile}
           cameraMode={cameraMode}
           weather={weather}
@@ -705,6 +776,7 @@ export default function App() {
           onPause={() => engineRef.current?.togglePause()}
           onResetCheckpoint={() => engineRef.current?.resetToCheckpoint()}
           onTouchInput={handleTouchInput}
+          onTouchSteer={handleTouchSteer}
         />
       )}
 
@@ -748,6 +820,8 @@ export default function App() {
           customization={bikeCustom}
           completedChallengesCount={completedChallenges.length}
           onChange={handleBikeChange}
+          onOrbit={(dYaw, dPitch, dZoom = 0) => engineRef.current?.orbitGarageCamera(dYaw, dPitch, dZoom)}
+          onCameraPreset={(p) => engineRef.current?.setGarageCameraPreset(p)}
           onClose={() => setGarageOpen(false)}
         />
       )}
@@ -776,6 +850,7 @@ export default function App() {
           settings={gamepadSettings}
           getLiveAxes={getLiveGamepadAxes}
           onChange={handleGamepadChange}
+          onRebindingChange={(active) => engineRef.current?.setGamepadRebinding(active)}
           onTestVibration={() => engineRef.current?.testGamepadVibration()}
           onClose={() => setGamepadOpen(false)}
         />

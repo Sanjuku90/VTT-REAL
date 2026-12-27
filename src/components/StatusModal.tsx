@@ -307,7 +307,7 @@ export function StatusModal({
                 >
                   Nouvelle Coupe
                 </button>
-              ) : (
+              ) : TRACK_LIST.length > 1 ? (
                 <button
                   type="button"
                   data-start="true"
@@ -316,9 +316,18 @@ export function StatusModal({
                 >
                   Suivante · {nextTrack.name}
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  data-start="true"
+                  onClick={onRestart}
+                  className="w-full cursor-pointer rounded-sm bg-[#E8632B] px-5 py-2.5 font-display text-xl font-bold tracking-[0.08em] text-[#F6F1E7] uppercase hover:bg-[#F26F36]"
+                >
+                  Rejouer
+                </button>
               )}
               <div className="flex items-center justify-between pt-1 text-xs font-semibold tracking-wider uppercase">
-                {!cupActive ? (
+                {!cupActive && TRACK_LIST.length > 1 ? (
                   <button
                     type="button"
                     onClick={onRestart}

@@ -1,11 +1,12 @@
-import { BIKE_PRESETS } from '../game/bikes';
+import { BIKE_PRESETS, RIDER_PRESETS } from '../game/bikes';
 import { formatTime, TRACK_LIST } from '../game/tracks';
-import type { BikeCategory, GameMode, TrackId } from '../game/types';
+import type { BikeCategory, GameMode, RiderId, TrackId } from '../game/types';
 
 interface TitleOverlayProps {
   selectedTrack: TrackId;
   gameMode: GameMode;
   bikeCategory: BikeCategory;
+  riderId?: RiderId;
   bestTimes: Record<TrackId, number | null>;
   completedChallengesCount: number;
   totalChallengesCount: number;
@@ -24,13 +25,13 @@ interface TitleOverlayProps {
 const MODE_LABELS: Array<{ id: GameMode; label: string }> = [
   { id: 'race', label: 'Chrono' },
   { id: 'freeride', label: 'Libre' },
-  { id: 'cup', label: 'Coupe' },
 ];
 
 export function TitleOverlay({
   selectedTrack,
   gameMode,
   bikeCategory,
+  riderId = 'enduro',
   bestTimes,
   completedChallengesCount,
   totalChallengesCount,
@@ -116,40 +117,23 @@ export function TitleOverlay({
             </div>
           </div>
 
-          {/* Minimal vertical track list */}
-          <div className="flex flex-col items-start gap-1.5" role="group" aria-label="Choix de la piste">
-            {TRACK_LIST.map((track) => {
-              const isActive = track.id === selectedTrack;
-              return (
-                <button
-                  key={track.id}
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onSelectTrack(track.id);
-                  }}
-                  className={`menu-link group flex cursor-pointer items-center gap-3 border-l-2 py-0.5 pl-3 text-left transition-colors ${
-                    isActive
-                      ? 'border-[#E8632B] text-[#F6F1E7]'
-                      : 'border-transparent text-[#F6F1E7]/58 hover:border-white/35 hover:text-[#F6F1E7]'
-                  }`}
-                >
-                  <span className="font-display text-xl leading-tight font-bold tracking-wide uppercase">
-                    {track.name}
-                  </span>
-                  {isActive && (
-                    <span className="font-mono text-[11px] font-medium text-[#E8C99B] tabular-nums">
-                      {track.difficulty}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            <div className="menu-link mt-1 pl-3.5 font-mono text-[11px] text-[#F6F1E7]/78 tabular-nums">
-              {activeTrack.length} m · -{activeTrack.maxDrop} m · {BIKE_PRESETS[bikeCategory].name}
+          {/* Active flagship trail summary */}
+          <div className="flex flex-col items-start gap-1">
+            <div className="menu-link flex items-center gap-3 border-l-2 border-[#E8632B] py-0.5 pl-3 text-left text-[#F6F1E7]">
+              <span className="font-display text-2xl leading-tight font-bold tracking-wide uppercase">
+                {activeTrack.name}
+              </span>
+              <span className="font-mono text-[11px] font-medium text-[#E8C99B] tabular-nums">
+                {activeTrack.difficulty}
+              </span>
+            </div>
+            <div className="menu-link pl-3.5 font-mono text-[11px] text-[#F6F1E7]/78 tabular-nums">
+              {activeTrack.length} m · -{activeTrack.maxDrop} m · Rivières &amp; Ponts
+            </div>
+            <div className="menu-link pl-3.5 font-mono text-[11px] text-[#F6F1E7]/65 tabular-nums">
+              {RIDER_PRESETS[riderId].name} · {BIKE_PRESETS[bikeCategory].name}
               {best !== null && (
-                <span className="text-[#E6B34B]"> · {formatTime(best)}</span>
+                <span className="text-[#E6B34B]"> · Record {formatTime(best)}</span>
               )}
             </div>
           </div>

@@ -7,25 +7,13 @@ import type {
 } from './types';
 
 export const TRACK_CHALLENGES: ChallengeDef[] = [
-  // Sentier des Pins
-  { id: 'pins_no_crash', trackId: 'pins', label: 'Zéro chute', kind: 'no_crash', target: 0 },
+  // Sentier des Pins — Descente Alpine 3.2 km
+  { id: 'pins_no_crash', trackId: 'pins', label: 'Zéro chute sur les 3,2 km', kind: 'no_crash', target: 0 },
   { id: 'pins_combo', trackId: 'pins', label: 'Combo Flow ×3', kind: 'combo', target: 3 },
+  { id: 'pins_radar', trackId: 'pins', label: 'Pointe à 90 km/h', kind: 'radar_speed', target: 90 },
+  { id: 'pins_risk', trackId: 'pins', label: 'Prendre une ligne noire', kind: 'risk_line', target: 1 },
+  { id: 'pins_tricks', trackId: 'pins', label: '6 figures posées', kind: 'tricks', target: 6 },
   { id: 'pins_gold', trackId: 'pins', label: 'Médaille d’or', kind: 'gold', target: 1 },
-
-  // Col de Granit
-  { id: 'granit_radar', trackId: 'granit', label: 'Pointe à 90 km/h', kind: 'radar_speed', target: 90 },
-  { id: 'granit_risk', trackId: 'granit', label: 'Prendre la ligne noire', kind: 'risk_line', target: 1 },
-  { id: 'granit_gold', trackId: 'granit', label: 'Médaille d’or', kind: 'gold', target: 1 },
-
-  // Park de Freeride
-  { id: 'park_tricks', trackId: 'park', label: '5 figures posées', kind: 'tricks', target: 5 },
-  { id: 'park_combo', trackId: 'park', label: 'Combo Flow ×4', kind: 'combo', target: 4 },
-  { id: 'park_risk', trackId: 'park', label: 'Prendre la ligne noire', kind: 'risk_line', target: 1 },
-
-  // Vallée des Brumes
-  { id: 'brumes_no_crash', trackId: 'brumes', label: 'Zéro chute', kind: 'no_crash', target: 0 },
-  { id: 'brumes_radar', trackId: 'brumes', label: 'Pointe à 95 km/h', kind: 'radar_speed', target: 95 },
-  { id: 'brumes_gold', trackId: 'brumes', label: 'Médaille d’or', kind: 'gold', target: 1 },
 ];
 
 export interface RunEvalInput {
@@ -228,7 +216,7 @@ export function decodeGhostShareCode(
     const p = JSON.parse(json) as Partial<SharedGhostPayload>;
     if (
       p.v !== 1 ||
-      (p.trackId !== 'pins' && p.trackId !== 'granit' && p.trackId !== 'park' && p.trackId !== 'brumes') ||
+      p.trackId !== 'pins' ||
       typeof p.bestTime !== 'number' ||
       !Number.isFinite(p.bestTime) ||
       p.bestTime <= 0 ||

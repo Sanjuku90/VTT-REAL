@@ -1,6 +1,8 @@
 export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
-export type TrackId = 'pins' | 'granit' | 'park' | 'brumes';
+export type TrackId = 'pins';
+
+export type RiderId = 'enduro' | 'freeride' | 'dh_pro' | 'explorer';
 
 export type Medal = 'or' | 'argent' | 'bronze' | 'aucune';
 
@@ -85,8 +87,30 @@ export interface BikePreset {
   };
 }
 
+export interface RiderPreset {
+  id: RiderId;
+  name: string;
+  role: string;
+  tagline: string;
+  badge: string;
+}
+
+export interface BikeSetup {
+  frameColor: string;
+  rimColor: string;
+  helmetColor: string;
+  jerseyColor: string;
+  goggleColor: string;
+  decalStyle: DecalStyle;
+  brakeGrade: BrakeGrade;
+  forkGrade: ForkGrade;
+  tireCompound: TireCompound;
+  suspensionPressure: number;
+}
+
 export interface BikeCustomization {
   category: BikeCategory;
+  riderId?: RiderId;
   frameColor: string;
   rimColor: string;
   helmetColor: string;
@@ -97,6 +121,7 @@ export interface BikeCustomization {
   forkGrade?: ForkGrade;
   tireCompound: TireCompound;
   suspensionPressure: number; // 0 = souple, 0.5 = standard, 1 = ferme
+  savedSetups?: Partial<Record<BikeCategory, BikeSetup>>;
 }
 
 export interface CupTrackResult {
@@ -174,6 +199,7 @@ export interface ObstacleDef {
   yaw: number;
   scale: number;
   tint: number;
+  halfLength?: number;
 }
 
 export interface SurfaceZoneDef {
@@ -214,6 +240,8 @@ export interface RampDef {
   height: number;
   yaw: number;
   kind?: 'kicker' | 'double' | 'hip';
+  backY?: number;
+  frontY?: number;
 }
 
 export interface BonusGateDef {
@@ -240,6 +268,44 @@ export interface BridgeDef {
   startZ: number;
   endZ: number;
   width: number;
+}
+
+export interface RiverDef {
+  id: number;
+  startZ: number;
+  endZ: number;
+  side: -1 | 1; // -1 = left side of trail, 1 = right side
+  sideOffset: number; // distance from trail center in meters (for side rivers)
+  width: number;
+  isCrossing?: boolean; // true = shallow fordable stream crossing right across the trail
+}
+
+export interface SkinnyDef {
+  id: number;
+  startZ: number;
+  endZ: number;
+  sideOffset: number; // lateral offset from trail center in meters (bypass stays open)
+  width: number;
+  height: number; // deck elevation above underlying trail
+}
+
+export interface WarningSignDef {
+  x: number;
+  z: number;
+  y: number;
+  yaw: number;
+  side: -1 | 1;
+  kind: 'bridge' | 'ford' | 'fork';
+}
+
+export interface WaterfallDef {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  width: number;
+  height: number;
 }
 
 export interface TrailFlagDef {
@@ -299,6 +365,10 @@ export interface TrackData {
   forks: ForkDef[];
   checkpoints: CheckpointDef[];
   bridges: BridgeDef[];
+  rivers: RiverDef[];
+  skinnies: SkinnyDef[];
+  warningSigns: WarningSignDef[];
+  waterfalls: WaterfallDef[];
   flags: TrailFlagDef[];
   finishZ: number;
   finishX: number;
@@ -423,6 +493,9 @@ export interface BikeState {
   // Recovery window on near-crash landings
   recoveryTimer: number;
   recoverySaves: number;
+  // Exact impact position for on-spot post-crash respawn
+  lastCrashX?: number;
+  lastCrashZ?: number;
   // Slow-mo feel on big airs
   timeScale: number;
   // Fork bonus tracking

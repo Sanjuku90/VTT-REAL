@@ -1,7 +1,9 @@
+import { useRef, type PointerEvent } from 'react';
 import type { RefObject } from 'react';
 import { MAX_CRASHES } from '../game/physics';
 import type { CameraViewMode, InputState, ToastMessage, WeatherMode } from '../game/types';
 import { ElevationProfile, type ElevationProfileData } from './ElevationProfile';
+import { TrailMinimap, type TrailMinimapData } from './TrailMinimap';
 
 export interface HudDomRefs {
   timerRef: RefObject<HTMLSpanElement | null>;
@@ -20,6 +22,8 @@ export interface HudDomRefs {
   distanceRef: RefObject<HTMLSpanElement | null>;
   riderDotRef: RefObject<SVGCircleElement | null>;
   ghostDotRef: RefObject<SVGCircleElement | null>;
+  minimapRiderDotRef: RefObject<SVGCircleElement | null>;
+  minimapGhostDotRef: RefObject<SVGCircleElement | null>;
   forkHintRef: RefObject<HTMLDivElement | null>;
   jumpCueRef: RefObject<HTMLDivElement | null>;
   tutorialHintRef: RefObject<HTMLDivElement | null>;
@@ -34,6 +38,7 @@ interface HudOverlayProps {
   checkpointIndex: number;
   trackLength: number;
   elevationData: ElevationProfileData | null;
+  minimapData: TrailMinimapData | null;
   showElevationProfile: boolean;
   cameraMode: CameraViewMode;
   weather?: WeatherMode;
@@ -47,6 +52,7 @@ interface HudOverlayProps {
   onPause: () => void;
   onResetCheckpoint?: () => void;
   onTouchInput: (key: keyof InputState, value: boolean) => void;
+  onTouchSteer?: (steer: number | undefined) => void;
 }
 
 function HelmetPip({ filled }: { filled: boolean }) {
@@ -74,14 +80,48 @@ export function HudOverlay({
   checkpointIndex,
   trackLength,
   elevationData,
+  minimapData,
   showElevationProfile,
   cameraMode,
   toast,
   onToggleCamera,
   onPause,
   onTouchInput,
+  onTouchSteer,
 }: HudOverlayProps) {
   const remaining = Math.max(0, MAX_CRASHES - crashes);
+  const knobRef = useRef<HTMLDivElement | null>(null);
+  const stickDragRef = useRef<{ id: number; cx: number } | null>(null);
+
+  const handleStickDown = (e: PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    stickDragRef.current = { id: e.pointerId, cx };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const maxR = 26;
+    const dx = Math.max(-maxR, Math.min(maxR, e.clientX - cx));
+    if (knobRef.current) knobRef.current.style.transform = `translate3d(${dx.toFixed(1)}px, 0, 0)`;
+    onTouchSteer?.(dx / maxR);
+  };
+
+  const handleStickMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!stickDragRef.current || stickDragRef.current.id !== e.pointerId) return;
+    const maxR = 26;
+    const dx = Math.max(-maxR, Math.min(maxR, e.clientX - stickDragRef.current.cx));
+    if (knobRef.current) knobRef.current.style.transform = `translate3d(${dx.toFixed(1)}px, 0, 0)`;
+    onTouchSteer?.(dx / maxR);
+  };
+
+  const handleStickUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (stickDragRef.current && stickDragRef.current.id === e.pointerId) {
+      stickDragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (knobRef.current) knobRef.current.style.transform = 'translate3d(0px, 0, 0)';
+      onTouchSteer?.(undefined);
+    }
+  };
 
   const toastColor =
     toast?.tone === 'danger'
@@ -223,13 +263,22 @@ export function HudOverlay({
             ref={refs.trickFeedRef}
             className="hud-stroke flex flex-col items-start gap-0.5 font-mono text-[11px] font-bold tracking-wider uppercase"
           />
-          {showElevationProfile && elevationData && (
-            <ElevationProfile
-              data={elevationData}
-              riderDotRef={refs.riderDotRef}
-              ghostDotRef={refs.ghostDotRef}
-            />
-          )}
+          <div className="flex items-end gap-2">
+            {showElevationProfile && elevationData && (
+              <ElevationProfile
+                data={elevationData}
+                riderDotRef={refs.riderDotRef}
+                ghostDotRef={refs.ghostDotRef}
+              />
+            )}
+            {minimapData && (
+              <TrailMinimap
+                data={minimapData}
+                riderDotRef={refs.minimapRiderDotRef}
+                ghostDotRef={refs.minimapGhostDotRef}
+              />
+            )}
+          </div>
           <div className="flex items-center gap-2">
             <div className="h-[2px] w-20 overflow-hidden bg-white/25 sm:w-28">
               <div
@@ -285,7 +334,7 @@ export function HudOverlay({
         </div>
 
         {/* Bottom-right: Descenders-style curved radial speedometer arc */}
-        <div className="relative flex h-24 w-32 flex-col items-end justify-end sm:h-28 sm:w-36">
+        <div className="relative flex h-20 w-28 flex-col items-end justify-end sm:h-28 sm:w-36">
           <svg
             viewBox="0 0 150 112"
             className="pointer-events-none absolute right-0 bottom-0 h-full w-full overflow-visible"
@@ -318,7 +367,7 @@ export function HudOverlay({
             <span
               ref={refs.speedRef}
               data-testid="hud-speed"
-              className="hud-stroke font-mono text-4xl leading-none font-bold text-[#45B8FF] tabular-nums sm:text-5xl"
+              className="hud-stroke font-mono text-3xl leading-none font-bold text-[#45B8FF] tabular-nums sm:text-5xl"
             >
               0
             </span>
@@ -344,30 +393,28 @@ export function HudOverlay({
         </div>
 
         {/* Touch controls on mobile/narrow screens only */}
-        <div className="pointer-events-auto fixed bottom-20 left-4 right-4 flex items-center justify-between gap-2 md:hidden">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              aria-label="Tourner à gauche"
-              onPointerDown={() => onTouchInput('left', true)}
-              onPointerUp={() => onTouchInput('left', false)}
-              onPointerLeave={() => onTouchInput('left', false)}
-              onPointerCancel={() => onTouchInput('left', false)}
-              className="hud-plate flex h-11 w-12 items-center justify-center rounded-sm text-base font-bold text-[#F6F1E7] active:bg-[#E8632B]"
+        <div className="pointer-events-auto fixed bottom-[9.25rem] left-4 right-4 flex items-center justify-between gap-2 md:hidden">
+          <div
+            role="slider"
+            aria-label="Direction analogique"
+            aria-valuemin={-1}
+            aria-valuemax={1}
+            aria-valuenow={0}
+            tabIndex={-1}
+            onPointerDown={handleStickDown}
+            onPointerMove={handleStickMove}
+            onPointerUp={handleStickUp}
+            onPointerCancel={handleStickUp}
+            className="hud-plate relative flex h-16 w-24 touch-none items-center justify-center rounded-full"
+          >
+            <div className="h-[2px] w-14 rounded-full bg-white/25" />
+            <div
+              ref={knobRef}
+              className="pointer-events-none absolute flex h-10 w-10 items-center justify-center rounded-full border border-[#F6F1E7]/70 bg-[#E8632B]/90 shadow-md"
+              style={{ transform: 'translate3d(0px, 0, 0)' }}
             >
-              ←
-            </button>
-            <button
-              type="button"
-              aria-label="Tourner à droite"
-              onPointerDown={() => onTouchInput('right', true)}
-              onPointerUp={() => onTouchInput('right', false)}
-              onPointerLeave={() => onTouchInput('right', false)}
-              onPointerCancel={() => onTouchInput('right', false)}
-              className="hud-plate flex h-11 w-12 items-center justify-center rounded-sm text-base font-bold text-[#F6F1E7] active:bg-[#E8632B]"
-            >
-              →
-            </button>
+              <span className="h-2.5 w-2.5 rounded-full bg-[#F6F1E7]" />
+            </div>
           </div>
           <div className="flex items-center gap-2">
             <button
