@@ -1,0 +1,6 @@
+{
+  "name": "Crête — Descente VTT",
+  "description": "Jeu de VTT de descente en 3D stylisée inspiré de Lonely Mountains : Downhill, avec deux pistes alpines, sauts, dérapages et chrono.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
